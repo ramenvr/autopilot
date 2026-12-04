@@ -610,6 +610,7 @@ def _walk_on(game, target, within=120.0, timeout=20.0, avoid_drops=True, jump_wh
     last_progress_at, best_left = 0.0, None
     since_progress = 0
     stuck_tries = 0
+    checked_at = None  # (when the stuck check last ran: the clock waits while the walker turns on the spot)
     short = 0
     sonar_at, flip = -1e9, False
     path, planned_version, planned_goal = None, -1, None
@@ -690,6 +691,8 @@ def _walk_on(game, target, within=120.0, timeout=20.0, avoid_drops=True, jump_wh
                 if blind:
                     path = [goal]  # (no way on the map: straight at it, and see; it may be stepped or jumped)
                 path = list(path)
+                if path != old:
+                    best_left = None  # (a new way may be longer than the old: progress is measured along it anew)
             # The next corner (and on past ones reached, or ones seen straight to)
             # (reached: within a step's run of it, however long a step takes, or close and already behind the way it
             # moves: a fast walker on a slow game steps over a corner and would turn back for it)
@@ -737,11 +740,15 @@ def _walk_on(game, target, within=120.0, timeout=20.0, avoid_drops=True, jump_wh
                                   "an interaction holding the mouse?)", {"distance": round(d), "replans": replans})
             # Stuck: no progress along the way for a second (and a few steps: a slow game steps seldom) while walking
             left = aim.dist2d(at) + sum(a.dist2d(b) for a, b in zip(path, path[1:]))
-            if best_left is None or left < best_left - 25 or not walking:
-                # (turning on the spot toward the way isn't being stuck: the clock starts once it walks)
+            if best_left is None or left < best_left - 25:
                 best_left, last_progress_at, since_progress = left, now, 0
-            else:
+            elif walking:
                 since_progress += 1
+            elif checked_at is not None:
+                # (turning on the spot toward the way isn't being stuck, nor is it progress: the clock waits while it
+                # turns, and goes on from where it was once it walks again; turning back and forth never restarts it)
+                last_progress_at += now - checked_at
+            checked_at = now
             if now - last_progress_at > 1.0 and since_progress >= MIN_CORRECTIONS // 2 and walking:
                 stuck_tries += 1
                 if stuck_tries > 5:
