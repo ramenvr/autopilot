@@ -2479,3 +2479,97 @@ def test_a_harness_may_name_the_events_kind_by_name(tmp_path):
     silent = Game(types.SimpleNamespace(), engine=types.SimpleNamespace(keys={}))
     silent.log("x", kind="y")
     silent.log(kind="y", t=1)
+
+
+class LateJev:
+    """Picks `likes` (else the first option) after `delay` s; notes the game time of each question."""
+
+    def __init__(self, likes, delay):
+        self.likes, self.delay = likes, delay
+        self.calls = 0
+
+    def system_one(self, state, questions):
+        self.calls += 1
+        time.sleep(self.delay)
+        names = list(questions["pick"].criteria)
+        best = self.likes if self.likes in names else names[0]
+        probs = {n: (0.9 if n == best else 0.1 / max(1, len(names) - 1)) for n in names}
+        choice = types.SimpleNamespace(choice=best, probabilities=probs, confidence=0.9)
+        return types.SimpleNamespace(choices={"pick": choice}, nouls={}, scores={})
+
+
+class ShortStepsHarness(Harness):
+    """Two short options (0.8 s each): Jev is asked mid-option at tempo 4, so a question is often in flight when one
+    ends."""
+    goal = "Step on"
+    tempo = 4.0
+    tick_hz = 30.0
+
+    def observe(self, game):
+        game.pose()  # (a read: the fake game's clock runs on reads)
+        return {"t": round(game.t, 1)}
+
+    def options(self, obs):
+        def step(g, o):
+            t0 = g.t
+            while g.t - t0 < 0.8:
+                yield
+
+        return [Option("step_a", "Step left", step), Option("step_b", "Step right", step)]
+
+    def status(self, obs):
+        return Status()
+
+
+def started_on_answers_asked_before_the_last_end(path):
+    """'started' decisions whose question was asked (game time) before the option before them ended."""
+    last_end, n, starts = None, 0, 0
+    for line in open(path, encoding="utf-8"):
+        e = json.loads(line)
+        if e["kind"] == "option_end":
+            last_end = e["t"]
+        elif e["kind"] == "decision" and e.get("action") == "started":
+            starts += 1
+            n += last_end is not None and e["t"] < last_end - 0.02
+    return n, starts
+
+
+@pytest.mark.parametrize("clock_step", [None, 1 / 64], ids=["fine_clock", "windows_clock"])
+def test_drop_pre_end_starts_no_option_from_a_question_asked_before_the_last_ended(game, tmp_path, monkeypatch,
+                                                                                    clock_step):
+    # windows_clock: time.monotonic() as Python 3.12 has it on Windows, in steps of 15.6 ms (GetTickCount64), so a
+    # question asked and an option ended in the same tick of the loop read the same time
+    if clock_step:
+        fine = time.monotonic
+        monkeypatch.setattr(time, "monotonic", lambda: math.floor(fine() / clock_step) * clock_step)
+        game.link._wall = time.monotonic()  # (the fake game's clock on the same steps from its first read)
+    monkeypatch.setenv("AUTOPILOT_DROP_PRE_END", "1")
+    path = str(tmp_path / "t.jsonl")
+    runtime.Runtime(game, ShortStepsHarness(), path, client=LateJev("step_a", 0.35), max_seconds=6).run()
+    pre, starts = started_on_answers_asked_before_the_last_end(path)
+    assert starts >= 3 and pre == 0, (pre, starts)
+
+
+def test_without_drop_pre_end_an_old_question_starts_the_next_option(game, tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOPILOT_DROP_PRE_END", raising=False)
+    path = str(tmp_path / "t.jsonl")
+    runtime.Runtime(game, ShortStepsHarness(), path, client=LateJev("step_a", 0.35), max_seconds=6).run()
+    pre, starts = started_on_answers_asked_before_the_last_end(path)
+    assert pre >= 1, (pre, starts)  # (today's behaviour, kept when the flag is off: the bug the flag fixes)
+
+
+def test_stale_seconds_drops_answers_too_old_to_start_an_option(game, tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOPILOT_STALE_SECONDS", "0.2")
+    path = str(tmp_path / "t.jsonl")
+    res = runtime.Runtime(game, ShortStepsHarness(), path, client=LateJev("step_a", 0.4), max_seconds=3).run()
+    kinds = [json.loads(line) for line in open(path, encoding="utf-8")]
+    assert not [e for e in kinds if e["kind"] == "option_start"], res
+    assert [e for e in kinds if e["kind"] == "decision" and e.get("action") == "stale"]
+
+
+def test_stale_seconds_keeps_answers_younger_than_the_budget(game, tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOPILOT_STALE_SECONDS", "2.0")
+    path = str(tmp_path / "t.jsonl")
+    runtime.Runtime(game, ShortStepsHarness(), path, client=LateJev("step_a", 0.1), max_seconds=3).run()
+    kinds = [json.loads(line) for line in open(path, encoding="utf-8")]
+    assert len([e for e in kinds if e["kind"] == "option_start"]) >= 2

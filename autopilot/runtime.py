@@ -34,6 +34,14 @@ MIN_ASK_GAP = 0.08  # seconds between two questions
 # overrides it, e.g. to evaluate a newer version
 JEV_MODEL = "jev-1.13.0"
 JEV_TIMEOUT = 1.5
+# An answer older than STALE_SECONDS (wall clock since it was asked) doesn't start or switch an option: it is dropped
+# ("stale" in the trace) and Jev is asked again, as when no answer came. None: off (the default).
+# AUTOPILOT_STALE_SECONDS overrides it (0: off). Answers that keep the running option are applied at any age. 2.0 s
+# when used: on 460 saved decisions it drops 22% of the answers that started an option (0.5 s drops 83%, 1.5 s 29%),
+# and with AUTOPILOT_DROP_PRE_END none of the rest (every answer over 1.5 s old there was asked before an ending)
+STALE_SECONDS = None
+# AUTOPILOT_DROP_PRE_END=1 (off by default): an answer to a question asked before the last option ended doesn't start
+# the next one (it was asked on the world from before what that option did); Jev is asked again
 KEEPALIVE = 120.0  # seconds an idle connection to Jev is kept
 WARM_EVERY = 15.0  # seconds Jev may be idle before a keep-warm call
 WARM_POLL = 1.0
@@ -250,6 +258,15 @@ class Runtime:
         self.decisions = 0
         self.last_names = None
         self.last_ask = -1e9
+        try:
+            self.stale_seconds = float(os.environ.get("AUTOPILOT_STALE_SECONDS") or STALE_SECONDS or 0) or None
+        except ValueError:
+            self.stale_seconds = STALE_SECONDS
+        self.drop_pre_end = (os.environ.get("AUTOPILOT_DROP_PRE_END") or "").strip() == "1"
+        # Options ended or stopped so far: a question asked at fewer was asked before the last one ended. A count, not
+        # a time: the loop asks and then steps the option in one tick, and time.monotonic() on Windows (Python 3.12)
+        # moves in 15.6 ms steps, so the two read the same time there
+        self.ended = 0
         self.errors = Counter()
         self.idle_gen = None
         self.cooldown = {}  # option name -> game time until which it isn't offered (it kept failing at once)
@@ -287,7 +304,7 @@ class Runtime:
         t = self.game.t
         asked = time.monotonic()
         self.call_ids += 1
-        meta = {"call": self.call_ids, "wall": round(time.time(), 3), "options": names}
+        meta = {"call": self.call_ids, "wall": round(time.time(), 3), "options": names, "ended": self.ended}
 
         def call():
             r = self.client.system_one(state=state, questions=questions)
@@ -301,7 +318,8 @@ class Runtime:
 
     def answers(self):
         """Answers that came back, oldest question first: [(probs, extra answers, latency, t, what was sent, meta)];
-        meta: the call's id, when it was asked (wall clock), the options offered, and the answer as it came."""
+        meta: the call's id, when it was asked (wall clock), the options offered, how many options had ended by then,
+        and the answer as it came."""
         done = []
         keep = []
         for item in self.pending:
@@ -330,7 +348,7 @@ class Runtime:
                     extra[k] = dict(getattr(a, "probabilities", None) or {a.choice: 1.0})
             for k, a in r.scores.items():
                 extra[k] = a.score
-            meta = dict(item[5], latency=latency)
+            meta = dict(item[5], latency=latency, asked=item[1])
             if self.calls is not None:
                 meta["response"] = answer_as_sent(r)
             done.append((probs, extra, latency, item[3], item[4], meta))
@@ -418,6 +436,7 @@ class Runtime:
             self.error(f"option {r.option.name} close", e)
         self.game.release_all()
         self.running = None
+        self.ended += 1
         self.stats[r.option.name]["interrupted"] += 1
         self.stall_tried[r.option.name]["interrupted"] += 1
         self.trace("option_end", t=self.game.t, option=r.option.name, seconds=round(self.game.t - r.t0, 2),
@@ -476,6 +495,7 @@ class Runtime:
             self.error(f"option {r.option.name}", e)
             ok, why, data = False, f"error: {type(e).__name__}: {e}", None
         self.running = None
+        self.ended += 1
         self.game.release_all()
         # Whether it worked is judged on the first observation begun after it ended (observe runs on its own: the
         # latest one may be older than what the option just did)
@@ -502,6 +522,20 @@ class Runtime:
         except (OSError, ValueError):
             pass
 
+    def stale(self, meta):
+        """Why an answer may not start or switch an option now (None: it may): asked before the last option ended
+        (AUTOPILOT_DROP_PRE_END, when none runs), or older than STALE_SECONDS."""
+        meta = meta or {}
+        if self.drop_pre_end and self.running is None and meta.get("ended", self.ended) < self.ended:
+            return "asked before the last option ended"
+        asked = meta.get("asked")
+        if asked is None:
+            return None
+        age = time.monotonic() - asked
+        if self.stale_seconds and age > self.stale_seconds:
+            return f"{age:.2f}s old (budget {self.stale_seconds:g}s)"
+        return None
+
     def apply(self, probs, extra, latency, opts_now, obs, asked_t, state, meta=None):
         self.decisions += 1
         by_name = {o.name: o for o in opts_now}
@@ -512,18 +546,27 @@ class Runtime:
             self.h.on_answers(extra, obs)
         except Exception as e:
             self.error("on_answers", e)
+        stale = None
         if chosen is None:
             pass
         elif self.running is None:
-            self.start(by_name[chosen], obs, p=round(live[chosen], 3))
-            action = "started"
+            stale = self.stale(meta)
+            if stale:
+                action = "stale"
+            else:
+                self.start(by_name[chosen], obs, p=round(live[chosen], 3))
+                action = "started"
         elif chosen == self.running.option.name:
             action = "kept"
             self.running.p = live[chosen]
         else:
             current = self.running.option.name
             margin = live[chosen] - live.get(current, 0.0)
-            if self.running.option.interruptible and (by_name[chosen].urgent or margin >= self.h.switch_margin):
+            stale = (self.running.option.interruptible and (by_name[chosen].urgent or margin >= self.h.switch_margin)
+                     and self.stale(meta))
+            if stale:
+                action = "stale"
+            elif self.running.option.interruptible and (by_name[chosen].urgent or margin >= self.h.switch_margin):
                 self.stop_running(f"switched to {chosen}")
                 self.start(by_name[chosen], obs, p=round(live[chosen], 3), why=f"switched from {current}")
                 action = "switched"
@@ -531,7 +574,8 @@ class Runtime:
                 action = "kept_running"
         meta = meta or {}
         self.trace("decision", t=asked_t, applied_t=self.game.t, latency=round(latency, 3), probs=probs,
-                   extra=extra, chosen=chosen, action=action, state=state.get("state"), call=meta.get("call"))
+                   extra=extra, chosen=chosen, action=action, state=state.get("state"), call=meta.get("call"),
+                   **({"stale": stale} if stale else {}))
         if meta:
             self.keep_call((None, None, None, asked_t, state, meta), latency_s=round(latency, 4),
                            response=meta.get("response"), applied_t=self.game.t,
