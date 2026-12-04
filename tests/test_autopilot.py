@@ -2455,3 +2455,80 @@ def test_a_harness_may_name_the_events_kind_by_name(tmp_path):
     silent = Game(types.SimpleNamespace(), engine=types.SimpleNamespace(keys={}))
     silent.log("x", kind="y")
     silent.log(kind="y", t=1)
+
+
+class CountingJev:
+    """Picks `likes` (or answers for no offered option when likes is None), sleeping `delay` s first; counts the calls,
+    the most in flight at once, and the calls asked while each option ran (state's now_doing)."""
+
+    def __init__(self, likes, delay=0.0):
+        self.likes, self.delay = likes, delay
+        self.calls, self.in_flight, self.most_in_flight = 0, 0, 0
+        self.during = {}
+        self.lock = threading.Lock()
+
+    def system_one(self, state, questions):
+        with self.lock:
+            self.calls += 1
+            self.in_flight += 1
+            self.most_in_flight = max(self.most_in_flight, self.in_flight)
+            doing = (state.get("now_doing") or {}).get("option")
+            if doing:
+                self.during[doing] = self.during.get(doing, 0) + 1
+        time.sleep(self.delay)
+        with self.lock:
+            self.in_flight -= 1
+        names = list(questions["pick"].criteria)
+        if self.likes in names:
+            probs = {self.likes: 0.9, **{n: 0.1 / len(names) for n in names if n != self.likes}}
+        else:
+            probs = {"not_offered": 1.0}
+        best = max(probs, key=probs.get)
+        choice = types.SimpleNamespace(choice=best, probabilities=probs, confidence=0.9)
+        return types.SimpleNamespace(choices={"pick": choice}, nouls={}, scores={})
+
+
+class ComboHarness(Harness):
+    """A combo that must finish (uninterruptible, about 2.5 s) and a stand-still."""
+    goal = "Do the combo"
+    tempo = 4.0
+    tick_hz = 30.0
+
+    def observe(self, game):
+        game.pose()  # (a read: the fake game's clock runs on reads)
+        return {"t": round(game.t, 1)}
+
+    def options(self, obs):
+        def combo(g, o):
+            t0 = g.t
+            while g.t - t0 < 2.5:
+                yield
+
+        return [Option("combo", "Do the three-hit combo", combo, interruptible=False),
+                Option("wait", "Stand still", lambda g, o: (x for x in range(3)))]
+
+    def status(self, obs):
+        return Status()
+
+
+def test_dedupe_skips_jev_while_an_uninterruptible_combo_runs(game, tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOPILOT_JEV_DEDUPE", "1")
+    jev = CountingJev("combo")
+    runtime.Runtime(game, ComboHarness(), str(tmp_path / "t.jsonl"), client=jev, max_seconds=4).run()
+    assert jev.calls >= 1
+    assert jev.during.get("combo", 0) == 0, jev.during  # its answer could never switch it
+
+
+def test_without_dedupe_jev_is_still_asked_during_the_combo(game, tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOPILOT_JEV_DEDUPE", raising=False)
+    jev = CountingJev("combo")
+    runtime.Runtime(game, ComboHarness(), str(tmp_path / "t.jsonl"), client=jev, max_seconds=4).run()
+    assert jev.during.get("combo", 0) >= 2, jev.during  # (today's behaviour, kept when the flag is off)
+
+
+def test_dedupe_keeps_one_question_in_flight_while_the_options_stay_the_same(game, tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOPILOT_JEV_DEDUPE", "1")
+    jev = CountingJev(None, delay=0.4)  # (never picks an offered option: nothing starts, Jev is asked on and on)
+    runtime.Runtime(game, ComboHarness(), str(tmp_path / "t.jsonl"), client=jev, max_seconds=3).run()
+    assert jev.calls >= 3
+    assert jev.most_in_flight == 1, jev.most_in_flight

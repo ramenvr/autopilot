@@ -29,6 +29,10 @@ DEFAULT_INSTRUCTIONS = (
 )
 MAX_IN_FLIGHT = 2
 MIN_ASK_GAP = 0.08  # seconds between two questions
+# AUTOPILOT_JEV_DEDUPE=1 (off by default): Jev isn't asked while an uninterruptible option runs (its answer can't
+# switch it; unless the harness asks questions of its own) and no second question goes out while one is in flight,
+# unless the options changed or the one in flight has waited DEDUPE_SLOW * JEV_TIMEOUT (see Runtime.may_ask)
+DEDUPE_SLOW = 0.7
 # Jev's version, by its exact id rather than an alias (jev-latest moves when TypeSafe ships one): play only changes
 # when this does, and Aura prices each id (an id it has no price for has its runs' bills refused). AUTOPILOT_JEV_MODEL
 # overrides it, e.g. to evaluate a newer version
@@ -250,6 +254,8 @@ class Runtime:
         self.decisions = 0
         self.last_names = None
         self.last_ask = -1e9
+        self.dedupe = (os.environ.get("AUTOPILOT_JEV_DEDUPE") or "").strip() == "1"
+        self.custom_questions = type(harness).questions is not Harness.questions
         self.errors = Counter()
         self.idle_gen = None
         self.cooldown = {}  # option name -> game time until which it isn't offered (it kept failing at once)
@@ -298,6 +304,17 @@ class Runtime:
                 "questions": {k: q.model_dump(mode="json", exclude_none=True) for k, q in questions.items()}}
         self.pending.append((fut, asked, names, t, sent, meta))
         self.last_ask = asked
+
+    def may_ask(self, now, changed):
+        """(AUTOPILOT_JEV_DEDUPE) Whether a question that is due is worth sending now: not while an uninterruptible
+        option runs (apply() can't switch it, so the answer would be spent; a harness with questions of its own
+        still gets them), and not while another question is in flight unless the options changed since or that one
+        is slow (asked DEDUPE_SLOW * JEV_TIMEOUT ago): the same request twice at an option's end gets one answer."""
+        if self.running is not None and not self.running.option.interruptible and not self.custom_questions:
+            return False
+        if self.pending and not changed and now - self.pending[-1][1] < JEV_TIMEOUT * DEDUPE_SLOW:
+            return False
+        return True
 
     def answers(self):
         """Answers that came back, oldest question first: [(probs, extra answers, latency, t, what was sent, meta)];
@@ -871,7 +888,9 @@ class Runtime:
                     if len(opts) == 1 and self.running is None:
                         self.start(opts[0], obs, p=1.0, why="the only option")
                         self.last_ask = now
-                    elif len(offered()) >= 2 and self.client is not None and (self.running is None or not self.pending):
+                    elif (len(offered()) >= 2 and self.client is not None
+                          and (self.running is None or not self.pending)
+                          and (not self.dedupe or self.may_ask(now, changed))):
                         self.ask(obs, offered())
                 # A game held paused runs again once there is something to drive the player with (or soon anyway)
                 if self.resume is not None:
