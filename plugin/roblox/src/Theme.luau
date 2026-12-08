@@ -67,6 +67,8 @@ Theme.TAGS = {
 }
 
 Theme.R_PLATE = 8
+-- a field's words in from its left and right edges (Theme.input: the Time limit's number; the run box's Model too)
+Theme.FIELD_PAD = 9
 
 -- Fonts by role
 local SANS_ID = 12187364147 -- IBM Plex Sans JP, in Roblox's font library
@@ -586,7 +588,7 @@ function Theme.input(parent: Instance?, opts: any?): TextBox
 	else
 		t.BackgroundColor3 = C.well
 		stroke = Theme.stroke(t, C.line)
-		Theme.pad(t, 9, if o.multiline then 6 else 0, 9, if o.multiline then 6 else 0)
+		Theme.pad(t, Theme.FIELD_PAD, if o.multiline then 6 else 0, Theme.FIELD_PAD, if o.multiline then 6 else 0)
 	end
 	t.Focused:Connect(function()
 		Theme.focused = t

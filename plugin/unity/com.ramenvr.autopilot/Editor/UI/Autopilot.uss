@@ -478,7 +478,8 @@
 .autopilot.narrow .prompt-input .unity-base-text-field__input { min-height: 120px; }
 .autopilot .run-row { margin-top: 8px; min-height: 28px; flex-wrap: wrap; }
 .autopilot .minutes-row { flex-direction: row; align-items: center; flex-shrink: 0; }
-.autopilot .minutes-key { margin-right: 8px; }
+/* (the Model before it as far from TIME LIMIT as TIME LIMIT from its field) */
+.autopilot .minutes-key, .autopilot .run-model { margin-right: 8px; }
 .autopilot .minutes-field { width: 52px; }
 .autopilot .run-button { margin-left: 8px; padding: 0 18px; }
 .autopilot .busy-line { font-size: 12px; color: #8b8f98; }

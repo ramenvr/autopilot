@@ -1980,6 +1980,9 @@ TSharedRef<SWidget> SPlaytestPanel::MakeRunModel()
 	// service, Aura's own plugin): no dropdown, and runs start as before
 	const FText What = LOCTEXT("RunModelTip", "The model this run plays with (kept for this project)");
 	auto Shown = [this](FPlaytestRunModel& Item) { bool bMissing = false; return ShownRunModel(Item, bMissing); };
+	// (its words as far in from the box's edges as the Time limit's number from its own: set here, since SComboBox takes
+	// its ContentPadding from the engine's ComboBox style, 0, before ComboBoxStyle is applied)
+	const FMargin TimeLimitPadding = FAutopilotStyle::Get().GetWidgetStyle<FSpinBoxStyle>("Autopilot.SpinBox").TextPadding;
 	return SNew(SBox)
 		.Padding(0.f, 0.f, 8.f, 0.f)
 		.MaxDesiredWidth(280.f)
@@ -1990,6 +1993,7 @@ TSharedRef<SWidget> SPlaytestPanel::MakeRunModel()
 			SAssignNew(RunModelCombo, SComboBox<TSharedPtr<FPlaytestRunModel>>)
 			.ComboBoxStyle(&FAutopilotStyle::Get().GetWidgetStyle<FComboBoxStyle>("Autopilot.ComboBox"))
 			.ItemStyle(&FAutopilotStyle::Get().GetWidgetStyle<FTableRowStyle>("Autopilot.Row"))
+			.ContentPadding(TimeLimitPadding)
 			.OptionsSource(&RunModelItems)
 			.ReselectionTriggersOnSelectionChanged(true)  // (choosing the entry shown keeps it: a pick, as any other)
 			.ToolTipText(What)

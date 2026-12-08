@@ -58,6 +58,9 @@ const SHADOW := Color(0, 0, 0, 0.55)  # a floating menu's shadow (nothing else c
 ## every control square (0); the switch keeps its pill.
 const R_PLATE := 8.0
 const PILL := 99.0
+## A field's content margins (left, top, right, bottom): its words in from the edges (the Time limit's number; the run
+## box's Model keeps its chevron as far in from the right)
+const FIELD_MARGINS := Vector4(9, 5, 9, 6)
 
 ## Colors for actions, given out in order of first appearance in a run (stable per name within it).
 const ACTION_COLORS := [Color("#f0873a"), Color("#7aa5d8"), Color("#e8a94e"), Color("#74b078"), Color("#a08ad8"),
@@ -370,7 +373,7 @@ static func theme(scale: float) -> Theme:
 		t.set_stylebox("panel", v, panels[v])
 
 	# Inputs: square fields in the well
-	var im := Vector4(9, 5, 9, 6)
+	var im := FIELD_MARGINS
 	for type in ["LineEdit", "TextEdit"]:
 		t.set_stylebox("normal", type, box(WELL, 0, LINE, 1, im))
 		t.set_stylebox("focus", type, focus_box(1))
