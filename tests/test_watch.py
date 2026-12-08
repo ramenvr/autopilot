@@ -239,3 +239,79 @@ def test_the_picture_summary_reads_the_trace():
     assert "Death at t=4.0s [hazard 0.9]: The player walked into a horizontal red beam." in text
     assert "looked stuck in 1" in text and "beam: yes in 1 of 1 looks" in text
     assert watch.picture_summary([{"kind": "start"}]) == []
+
+
+class TextOnlyWire:
+    """A vision model's wire whose model takes only text: every ask answers HTTP 400 (as a relay's does)."""
+    asked = []
+
+    def __init__(self, route, provider, **kw):
+        self.route = route
+
+    def ask(self, parts, system, max_tokens=None, effort=None):
+        TextOnlyWire.asked.append(len(parts))
+        raise RuntimeError('HTTP 400: {"error": {"message": "model deepseek-x does not support image input"}}')
+
+
+def _filmed(seconds_before=6.0, seconds_after=30.0):
+    frames, wall = Frames(), time.time()
+    n = int((seconds_before + seconds_after) / 0.2)
+    for i in range(n):
+        frames.add(b"\xff\xd8\xff" + bytes([i % 256]), 10.0 + i * 0.2, wall - seconds_before + i * 0.2)
+    return frames, wall
+
+
+def test_a_vision_model_that_refuses_pictures_is_asked_once_a_run(monkeypatch):
+    from autopilot import vision
+
+    monkeypatch.setattr(vision, "Wire", TextOnlyWire)
+    TextOnlyWire.asked = []
+    frames, wall = _filmed()
+    looker = watch.Looker(frames, jev=None, route=("openai", "http://x", "k", "deepseek-x", "/v1/chat"))
+    for _ in range(3):
+        try:
+            looker.look(wall - 5.0, wall, watch.DEFAULT)
+        except RuntimeError:
+            pass
+    assert len(TextOnlyWire.asked) == 1 and looker.route is None
+    assert looker.available() and "no model that looks" in looker.available()
+    assert looker.describe(wall - 5.0, wall) is None and len(TextOnlyWire.asked) == 1
+    # (an error that may pass, a timeout, keeps the route)
+    assert not watch.permanent_error(TimeoutError("read timed out")) and not watch.permanent_error("HTTP 500: busy")
+    assert not watch.permanent_error(RuntimeError("took 1400 ms on the model"))
+
+
+def test_the_breaker_can_be_turned_off(monkeypatch):
+    from autopilot import vision
+
+    monkeypatch.setattr(vision, "Wire", TextOnlyWire)
+    monkeypatch.setenv("AUTOPILOT_WATCH_BREAKER", "0")
+    TextOnlyWire.asked = []
+    frames, wall = _filmed()
+    looker = watch.Looker(frames, jev=None, route=("openai", "http://x", "k", "deepseek-x", "/v1/chat"))
+    for _ in range(3):
+        try:
+            looker.look(wall - 5.0, wall, watch.DEFAULT)
+        except RuntimeError:
+            pass
+    assert len(TextOnlyWire.asked) == 3 and looker.route is not None
+
+
+def test_the_watcher_stops_once_nothing_is_left_to_look_with(tmp_path, monkeypatch):
+    from autopilot import vision
+
+    monkeypatch.setattr(vision, "Wire", TextOnlyWire)
+    TextOnlyWire.asked = []
+    frames, _ = _filmed()
+    looker = watch.Looker(frames, jev=None, route=("openai", "http://x", "k", "deepseek-x", "/v1/chat"))
+    h = DyingHarness()
+    rt = runtime.Runtime(Game(FakeLink()), h, str(tmp_path / "t.jsonl"), client=FakeJev("go"), max_seconds=20,
+                         looker=looker)
+    res = rt.run()
+    assert res["status"]["state"] == "done", res
+    # one ask with the pictures, then none: no more looks, and the deaths' reviews ask nothing
+    assert len(TextOnlyWire.asked) == 1, TextOnlyWire.asked
+    events = [json.loads(line) for line in open(tmp_path / "t.jsonl", encoding="utf-8")]
+    kinds = [e["kind"] for e in events]
+    assert kinds.count("watch_off") == 1 and kinds.count("watch_error") == 1
+    assert "no model that looks" in next(e for e in events if e["kind"] == "watch_off")["why"]
