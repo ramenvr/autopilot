@@ -367,6 +367,8 @@ def teleport(game, to, actor=None, why="research"):
             game.set(actor, "position", game.to_native(point), why=why)
         elif name == "godot":
             game.set(actor, "global_position", game.to_native(point), why=why)
+        elif name == "love":
+            game.set(actor, "position", game.to_native(point), why=why)
         elif name == "roblox":
             # (a model's or part's pivot, as PivotTo moves it: the character's feet stay as far below its root)
             game.set(actor, "position", game.to_native(point), why=why)

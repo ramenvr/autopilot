@@ -1979,10 +1979,10 @@ SERVER_HELP = f"the Aura server (default: AUTOPILOT_AURA_URL, else AUTOPILOT_AUR
 
 def parser():
     ap = argparse.ArgumentParser(prog="autopilot",
-                                 description="Automated playtesting for Unreal, Unity, Godot and Roblox.")
+                                 description="Automated playtesting for Unreal, Unity, Godot, LÖVE and Roblox.")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    project_help = ("the game's project on this machine: a .uproject, a Unity project folder, a project.godot, or a "
-                    "Roblox place (a Rojo project folder or a .rbxl/.rbxlx)")
+    project_help = ("the game's project on this machine: a .uproject, a Unity project folder, a project.godot, a "
+                    "LÖVE game's folder (its main.lua), or a Roblox place (a Rojo project folder or a .rbxl/.rbxlx)")
     s = sub.add_parser("serve", help="run what the editor's Autopilot tab starts")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--http-port", type=int, help=HTTP_HELP)
