@@ -518,6 +518,15 @@ void SPlaytestPanel::Tick(const FGeometry& AllottedGeometry, const double InCurr
 		{
 			RebuildSettings();
 		}
+		// (the Instructions for Autopilot box: what the agent service said since, unless the box has the caret)
+		const UPlaytestSubsystem* Told = DetectorsBridge();
+		if (Told && InstructionsBox.IsValid() && Told->GetInstructionsRevision() != InstructionsSeen && !InstructionsBox->HasKeyboardFocus())
+		{
+			InstructionsSeen = Told->GetInstructionsRevision();
+			bSettingInstructions = true;
+			InstructionsBox->SetText(FText::FromString(Told->HasInstructionsDraft() ? Told->GetInstructionsDraft() : Told->GetInstructions()));
+			bSettingInstructions = false;
+		}
 	}
 }
 
@@ -1062,6 +1071,7 @@ void SPlaytestPanel::ToggleSettings()
 		if (UPlaytestSubsystem* Bridge = UPlaytestSubsystem::Get())
 		{
 			Bridge->RequestAccount();
+			Bridge->ReadInstructions();  // (the Instructions for Autopilot box shows the file as it is now)
 		}
 	}
 }
@@ -1856,7 +1866,11 @@ TSharedRef<SWidget> SPlaytestPanel::MakeComposer()
 	// connection and Disconnect. The kind of run the words ask for is the decision model's to read once the run starts
 	auto Shown = [](bool bShow) { return bShow ? EVisibility::Visible : EVisibility::Collapsed; };
 	TSharedRef<SHorizontalBox> RunRow = SNew(SHorizontalBox)
-		+ SHorizontalBox::Slot().FillWidth(1.f)
+		// (the Model, when the agent service offers a choice: in the row's spare width, cut short in a narrow dock)
+		+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).HAlign(HAlign_Left)
+		[
+			MakeRunModel()
+		]
 		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 8.f, 0.f)
 		[
 			SNew(SBox)
@@ -1959,6 +1973,142 @@ TSharedRef<SWidget> SPlaytestPanel::MakeComposer()
 		ComposerMax, TAttribute<FMargin>::CreateLambda([this]() { return bNarrow ? FMargin(12.f, 16.f, 12.f, 12.f) : FMargin(20.f, 28.f, 20.f, 20.f); }));
 }
 
+TSharedRef<SWidget> SPlaytestPanel::MakeRunModel()
+{
+	// The Model the run plays (the account frame's run_choices): Autopilot's own first, then Aura's chat models when
+	// signed in, or each agent's models with your own keys; kept for this project. None offered (an older agent
+	// service, Aura's own plugin): no dropdown, and runs start as before
+	const FText What = LOCTEXT("RunModelTip", "The model this run plays with (kept for this project)");
+	auto Shown = [this](FPlaytestRunModel& Item) { bool bMissing = false; return ShownRunModel(Item, bMissing); };
+	return SNew(SBox)
+		.Padding(0.f, 0.f, 8.f, 0.f)
+		.MaxDesiredWidth(280.f)
+		.HeightOverride(AutopilotUI::ButtonHeight)
+		.Clipping(EWidgetClipping::ClipToBounds)
+		.Visibility_Lambda([Shown]() { FPlaytestRunModel Item; return Shown(Item) ? EVisibility::Visible : EVisibility::Collapsed; })
+		[
+			SAssignNew(RunModelCombo, SComboBox<TSharedPtr<FPlaytestRunModel>>)
+			.ComboBoxStyle(&FAutopilotStyle::Get().GetWidgetStyle<FComboBoxStyle>("Autopilot.ComboBox"))
+			.ItemStyle(&FAutopilotStyle::Get().GetWidgetStyle<FTableRowStyle>("Autopilot.Row"))
+			.OptionsSource(&RunModelItems)
+			.ReselectionTriggersOnSelectionChanged(true)  // (choosing the entry shown keeps it: a pick, as any other)
+			.ToolTipText(What)
+			.AccessibleText(What)
+			.OnComboBoxOpening_Lambda([this, Shown]()
+			{
+				// (the last account frame's entries, opening on the one shown)
+				FPlaytestRunModel Now;
+				const bool bShown = Shown(Now);
+				RunModelItems.Reset();
+				TSharedPtr<FPlaytestRunModel> Selected;
+				for (const FPlaytestRunModel& Item : ShownAccount().RunChoices.Items)
+				{
+					RunModelItems.Add(MakeShared<FPlaytestRunModel>(Item));
+					if (bShown && !Selected.IsValid() && Item.Agent == Now.Agent && Item.Model == Now.Model && Item.bOwn == Now.bOwn)
+					{
+						Selected = RunModelItems.Last();
+					}
+				}
+				if (RunModelCombo.IsValid())
+				{
+					RunModelCombo->RefreshOptions();
+					if (Selected.IsValid())
+					{
+						RunModelCombo->SetSelectedItem(Selected);
+					}
+					else
+					{
+						RunModelCombo->ClearSelection();
+					}
+				}
+			})
+			.OnGenerateWidget_Lambda([](TSharedPtr<FPlaytestRunModel> Item) -> TSharedRef<SWidget>
+			{
+				// (one that can't be picked here is greyed, with why)
+				const bool bPlayable = Item.IsValid() && Item->bPlayable;
+				const FString Words = !Item.IsValid() ? FString()
+					: bPlayable || Item->Reason.IsEmpty() ? Item->Label : FString::Printf(TEXT("%s (%s)"), *Item->Label, *Item->Reason);
+				return SNew(SBox).Padding(FMargin(9.f, 5.f))
+					[
+						SNew(STextBlock)
+						.Text(Str(Words))
+						.Font(FAutopilotStyle::Font(EAutopilotFont::Body, 13.f))
+						.ColorAndOpacity(FSlateColor(bPlayable ? AutopilotColor::Text() : AutopilotColor::Muted()))
+					];
+			})
+			.OnSelectionChanged_Lambda([this](TSharedPtr<FPlaytestRunModel> Item, ESelectInfo::Type How)
+			{
+				const FString Said = OnRunModelSelected(Item, How);
+				if (!Said.IsEmpty())
+				{
+					FAutopilotSession::Get().Say(Said);
+				}
+			})
+			[
+				SNew(STextBlock)
+				.Font(FAutopilotStyle::Font(EAutopilotFont::Body, 13.f))
+				.ColorAndOpacity(FSlateColor(AutopilotColor::Text()))
+				.OverflowPolicy(ETextOverflowPolicy::Ellipsis)
+				.Text_Lambda([Shown]() { FPlaytestRunModel Item; return Shown(Item) ? Str(Item.Label) : FText::GetEmpty(); })
+			]
+		];
+}
+
+FString SPlaytestPanel::OnRunModelSelected(const TSharedPtr<FPlaytestRunModel>& Item, ESelectInfo::Type How)
+{
+	// (the box set from code, as it opens, saves nothing)
+	if (!Item.IsValid() || How == ESelectInfo::Direct)
+	{
+		return FString();
+	}
+	if (!Item->bPlayable)
+	{
+		// (its words for the status line, and the pick stays: a model Aura's list greys)
+		return FString::Printf(TEXT("%s: %s"), *Item->Label, Item->Reason.IsEmpty() ? TEXT("can't be picked here") : *Item->Reason);
+	}
+	PickRunModel(*Item);
+	return FString();
+}
+
+bool SPlaytestPanel::ShownRunModel(FPlaytestRunModel& Out, bool& bOutProjectMissing) const
+{
+	const FPlaytestAccount& Account = ShownAccount();
+	const bool bAura = Account.Mode == TEXT("aura");
+	const int32 Index = PlaytestAccount::StartRunModel(Account.RunChoices, ProjectRunPick(bAura), bRunModelPicked[bAura ? 1 : 0], bOutProjectMissing);
+	if (!Account.RunChoices.bOffered || !Account.RunChoices.Items.IsValidIndex(Index))
+	{
+		bOutProjectMissing = false;
+		return false;
+	}
+	Out = Account.RunChoices.Items[Index];
+	return true;
+}
+
+FPlaytestRunPick SPlaytestPanel::ProjectRunPick(bool bAura) const
+{
+	const UPlaytestSettings* Settings = GetDefault<UPlaytestSettings>();
+	const FPlaytestRunPickSetting& Kept = bAura ? Settings->RunPickAura : Settings->RunPickOwnKeys;
+	FPlaytestRunPick Pick;
+	Pick.Agent = Kept.Agent;
+	Pick.Model = Kept.Model;
+	Pick.bOwn = Kept.bOwn;
+	return Pick;
+}
+
+void SPlaytestPanel::PickRunModel(const FPlaytestRunModel& Item)
+{
+	// Kept for this project only (beside the Time limit), one for each way runs go: never the agent service's pair for
+	// the computer, so the other editors' runs and a project with no pick of its own play as the agent service says
+	const bool bAura = ShownAccount().Mode == TEXT("aura");
+	UPlaytestSettings* Settings = GetMutableDefault<UPlaytestSettings>();
+	FPlaytestRunPickSetting& Kept = bAura ? Settings->RunPickAura : Settings->RunPickOwnKeys;
+	Kept.Agent = Item.Agent;
+	Kept.Model = Item.Model;
+	Kept.bOwn = Item.bOwn;
+	Settings->SaveConfig();
+	bRunModelPicked[bAura ? 1 : 0] = true;  // (picked here: it wins over serve's --model from now on)
+}
+
 TSharedRef<SWidget> SPlaytestPanel::MakeOutOfCredits()
 {
 	// Aura's words while the team has no credits left for a run (the account frame's out_of_credits), red, over the
@@ -1994,6 +2144,26 @@ TSharedRef<SWidget> SPlaytestPanel::MakeOutOfCredits()
 		];
 }
 
+TSharedRef<FJsonObject> SPlaytestPanel::RunStartFrame(const FString& Text, FString& OutPrompt, FString& OutSaid) const
+{
+	TSharedRef<FJsonObject> Frame = FAutopilotSession::RunFrame(Text, TimeLimit, GetDefault<UPlaytestSettings>()->DesignBrief, OutPrompt);
+	// The Model shown goes with the run (none offered: the frame as before); this project's pick not offered now: said
+	OutSaid.Reset();
+	FPlaytestRunModel Model;
+	bool bProjectMissing = false;
+	if (ShownRunModel(Model, bProjectMissing))
+	{
+		const FPlaytestAccount& Account = ShownAccount();
+		PlaytestAccount::AddRunPick(Frame, Account.RunChoices, Model);
+		if (bProjectMissing)
+		{
+			OutSaid = FString::Printf(TEXT("This project's model %s isn't offered now: this run plays %s"),
+				*ProjectRunPick(Account.Mode == TEXT("aura")).Model, *Model.Label);
+		}
+	}
+	return Frame;
+}
+
 FReply SPlaytestPanel::OnRun()
 {
 	if (PromptText().IsEmpty())
@@ -2011,7 +2181,12 @@ FReply SPlaytestPanel::OnRun()
 		return FReply::Handled();
 	}
 	FString Prompt;
-	const TSharedRef<FJsonObject> Frame = FAutopilotSession::RunFrame(PromptText(), TimeLimit, GetDefault<UPlaytestSettings>()->DesignBrief, Prompt);
+	FString Said;
+	const TSharedRef<FJsonObject> Frame = RunStartFrame(PromptText(), Prompt, Said);
+	if (!Said.IsEmpty())
+	{
+		FAutopilotSession::Get().Say(Said);
+	}
 	// (its kind blank until the decision model reads it: run_kind)
 	if (TSharedPtr<FAutopilotRun> Run = FAutopilotSession::Get().StartRun(FString(), Prompt, Frame))
 	{
@@ -2363,17 +2538,36 @@ TSharedRef<SWidget> SPlaytestPanel::MakeSteerBar(bool bFeed)
 {
 	// Steer: the user's words to the run while it plays (it goes on from where the game is). Shown while the run goes, on
 	// the Live page and under the Feed tab (one box: what is typed in one shows in the other). Words can be typed at any
-	// stage and are kept; Steer only at the Rollout; both locked while it stops
-	TSharedRef<SButton> Steer = AutopilotUI::Button(LOCTEXT("Steer", "Steer"), "Autopilot.Button.Primary", FOnClicked::CreateSP(this, &SPlaytestPanel::OnSteer),
-		TAttribute<bool>::CreateLambda([this]()
+	// stage and are kept; sent only at the Rollout; both locked while it stops. With an agent service that tells hints
+	// from redirects (HasSteerModes) the words go as a hint (Send, Enter: play goes on) or a redirect (Redirect: the
+	// attempt playing now ends); else as one steer (Steer), as before
+	const TAttribute<bool> CanSend = TAttribute<bool>::CreateLambda([this]()
+	{
+		return IsSteerOpen() && !IsStopping() && !SteerText().TrimStartAndEnd().IsEmpty();
+	});
+	TSharedRef<SButton> Steer = AutopilotUI::Button(TAttribute<FText>::CreateLambda([this]()
 		{
-			return IsSteerOpen() && !IsStopping() && !SteerText().TrimStartAndEnd().IsEmpty();
-		}));
+			return HasSteerModes() ? LOCTEXT("SteerSend", "Send") : LOCTEXT("Steer", "Steer");
+		}),
+		"Autopilot.Button.Primary", FOnClicked::CreateSP(this, &SPlaytestPanel::OnSteer, false), CanSend);
 	Steer->SetToolTip(AutopilotUI::Tip(TAttribute<FText>::CreateLambda([this]()
 	{
-		return IsSteerOpen() || IsStopping() ? FText::GetEmpty() : LOCTEXT("SteerLater", "You can steer once the game is playing");
+		return IsStopping() ? FText::GetEmpty()
+			: !IsSteerOpen() ? LOCTEXT("SteerLater", "You can steer once the game is playing")
+			: HasSteerModes() ? LOCTEXT("SteerSendTip", "Autopilot reads your hint and keeps playing")
+			: FText::GetEmpty();
 	})));
 	(bFeed ? FeedSteerButton : SteerButton) = Steer;
+	TSharedRef<SButton> Redirect = AutopilotUI::Button(LOCTEXT("SteerRedirect", "Redirect"), "Autopilot.Button",
+		FOnClicked::CreateSP(this, &SPlaytestPanel::OnSteer, true), CanSend);
+	Redirect->SetToolTip(AutopilotUI::Tip(TAttribute<FText>::CreateLambda([this]()
+	{
+		return IsStopping() ? FText::GetEmpty()
+			: !IsSteerOpen() ? LOCTEXT("SteerLater", "You can steer once the game is playing")
+			: LOCTEXT("SteerRedirectTip", "End the current attempt now and play on from your words");
+	})));
+	Redirect->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]() { return HasSteerModes() ? EVisibility::Visible : EVisibility::Collapsed; }));
+	(bFeed ? FeedRedirectButton : RedirectButton) = Redirect;
 	TSharedPtr<SMultiLineEditableTextBox>& Box = bFeed ? FeedSteerBox : SteerBox;
 	return SNew(SVerticalBox)
 		.Visibility_Lambda([this]() { return IsSteerShown() ? EVisibility::Visible : EVisibility::Collapsed; })
@@ -2395,7 +2589,11 @@ TSharedRef<SWidget> SPlaytestPanel::MakeSteerBar(bool bFeed)
 					[
 						SAssignNew(Box, SMultiLineEditableTextBox)
 						.Style(&FAutopilotStyle::Get().GetWidgetStyle<FEditableTextBoxStyle>("Autopilot.TextBox.Bare"))
-						.HintText(LOCTEXT("SteerHint", "Send a steering prompt to Autopilot"))
+						.HintText_Lambda([this]()
+						{
+							return HasSteerModes() ? LOCTEXT("SteerHintModes", "Add a hint; Autopilot keeps playing")
+								: LOCTEXT("SteerHint", "Send a steering prompt to Autopilot");
+						})
 						.IsEnabled_Lambda([this]() { return !IsStopping(); })
 						.AutoWrapText(true)
 						.OnKeyDownHandler(this, &SPlaytestPanel::OnSteerKey)
@@ -2413,6 +2611,10 @@ TSharedRef<SWidget> SPlaytestPanel::MakeSteerBar(bool bFeed)
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 				[
 					Steer
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(6.f, 0.f, 0.f, 0.f)
+				[
+					Redirect
 				])
 			]
 		];
@@ -2759,10 +2961,15 @@ bool SPlaytestPanel::IsSteerOpen() const
 	return IsSteerShown() && FAutopilotSession::SteersAt(*Selected());
 }
 
-FReply SPlaytestPanel::OnSteer()
+bool SPlaytestPanel::HasSteerModes() const
+{
+	return TestSteerModes.IsSet() ? TestSteerModes.GetValue() : FAutopilotSession::Get().CanRedirect();
+}
+
+FReply SPlaytestPanel::OnSteer(bool bRedirect)
 {
 	// (outside the Rollout nothing is sent and the words stay for the next one: SteerRun refuses too)
-	if (IsSteerOpen() && !IsStopping() && FAutopilotSession::Get().SteerRun(SteerText()))
+	if (IsSteerOpen() && !IsStopping() && FAutopilotSession::Get().SteerRun(SteerText(), bRedirect))
 	{
 		for (const TSharedPtr<SMultiLineEditableTextBox>& Box : { SteerBox, FeedSteerBox })
 		{
@@ -3124,12 +3331,102 @@ void SPlaytestPanel::RebuildResult(TSharedPtr<FAutopilotRun> Shown)
 		[
 			AutopilotUI::Label(FText::Format(LOCTEXT("EngineFindings", "Engine findings · {0}"), EngineFindings.Num()))
 		];
+		// (a detector with many kinds, as one out_of_world per class of actor: one card naming every kind, its own cards
+		// under it when asked)
+		const TArray<TArray<TSharedPtr<FAutopilotFinding>>> Groups = Run->EngineFindingGroups();
+		TSet<FString> GroupShown;
 		for (const TSharedPtr<FAutopilotFinding>& F : EngineFindings)
 		{
-			ResultBox->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[MakeEngineCard(Run, F)];
+			const TArray<TSharedPtr<FAutopilotFinding>>* Group = Groups.FindByPredicate([&F](const TArray<TSharedPtr<FAutopilotFinding>>& G) { return G[0]->Detector == F->Detector; });
+			if (!Group || Group->Num() <= FAutopilotRun::FindingGroupAt)
+			{
+				ResultBox->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[MakeEngineCard(Run, F)];
+				continue;
+			}
+			if (GroupShown.Contains(F->Detector))
+			{
+				continue;
+			}
+			GroupShown.Add(F->Detector);
+			ResultBox->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[MakeEngineGroupCard(Run, *Group)];
+			if (OpenGroups.Contains(GroupKey(*Run, F->Detector)))
+			{
+				for (const TSharedPtr<FAutopilotFinding>& Each : *Group)
+				{
+					ResultBox->AddSlot().AutoHeight().Padding(16.f, 8.f, 0.f, 0.f)[MakeEngineCard(Run, Each)];
+				}
+			}
 		}
 	}
 }
+
+FString SPlaytestPanel::GroupKey(const FAutopilotRun& Run, const FString& Detector)
+{
+	return FString::Printf(TEXT("%d/%s"), Run.Id, *Detector);
+}
+
+TSharedRef<SWidget> SPlaytestPanel::MakeEngineGroupCard(const TSharedPtr<FAutopilotRun>& Run, const TArray<TSharedPtr<FAutopilotFinding>>& Group)
+{
+	// A detector's many kinds on one card: its highest severity, the detector, how many kinds, the first's words, every
+	// kind (mono, wrapped) and Show each / Hide (its own cards under it)
+	const FString Detector = Group[0]->Detector;
+	const FString Severity = FAutopilotRun::TopSeverity(Group);
+	const FString Key = GroupKey(*Run, Detector);
+	const bool bOpen = OpenGroups.Contains(Key);
+	TSharedRef<SVerticalBox> Body = SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 8.f, 0.f)
+			[
+				AutopilotUI::Tag(Str(SeverityWord(Severity)), AutopilotUI::SeverityTone(Severity))
+			]
+			+ SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+			[
+				AutopilotUI::Mono(Str(Detector), 10.f, FSlateColor(AutopilotColor::Muted()))
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 0.f, 0.f)
+			[
+				AutopilotUI::Mono(FText::Format(LOCTEXT("GroupKinds", "{0} kinds"), Group.Num()), 12.f, FSlateColor(AutopilotColor::Text()), true)
+			]
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
+		[
+			SNew(STextBlock)
+			.Text(Str(Group[0]->Summary))
+			.Font(FAutopilotStyle::Font(EAutopilotFont::BodyMedium, 13.f))
+			.LineHeightPercentage(AutopilotUI::BodyLineHeight)
+			.AutoWrapText(true)
+			.ColorAndOpacity(FSlateColor(AutopilotColor::Text()))
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
+		[
+			SNew(STextBlock)
+			.Text(Str(FAutopilotRun::KindsLine(Group, false)))
+			.Font(FAutopilotStyle::Font(EAutopilotFont::Mono, 10.f))
+			.ColorAndOpacity(FSlateColor(AutopilotColor::Muted()))
+			.AutoWrapText(true)
+		];
+	TSharedRef<SWrapBox> Row = ButtonRow();
+	TWeakPtr<FAutopilotRun> WeakRun = Run;
+	AddTo(Row, SmallButton(bOpen ? LOCTEXT("GroupHide", "Hide") : LOCTEXT("GroupShowEach", "Show each"), "Autopilot.Button.Quiet",
+		FOnClicked::CreateLambda([this, WeakRun, Key]()
+		{
+			if (OpenGroups.Contains(Key))
+			{
+				OpenGroups.Remove(Key);
+			}
+			else
+			{
+				OpenGroups.Add(Key);
+			}
+			RebuildResult(WeakRun.Pin());
+			return FReply::Handled();
+		})));
+	Body->AddSlot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)[Row];
+	return AutopilotUI::Plate(FMargin(12.f, 11.f), Body);
+}
+
 FReply SPlaytestPanel::OnRunAgain(TSharedPtr<FAutopilotRun> Run)
 {
 	if (!Run.IsValid() || !Run->Frame.IsValid())
@@ -3350,7 +3647,163 @@ bool SPlaytestPanel::ResearchShown() const
 	{
 		return Prefs.ResearchChoice.GetValue();
 	}
-	return !GetDefault<UPlaytestSettings>()->bUseWithAura;
+	return true;
+}
+
+TSharedRef<SWidget> SPlaytestPanel::MakeBugDetectors()
+{
+	// (as the sharing card: the switch under its name, and beside it "Bug detectors on" / "Bug detectors off". The agent
+	// service keeps it for the project: flipped, it shows the new value at once and the memory_state it answers with
+	// confirms it. Not connected: greyed, showing what it last said, and flipped the status line says why. Connected to
+	// an agent service older than this plugin, which can't turn them off: greyed and on (it runs them), a line under it
+	// saying why, and flipped the status line says it too)
+	const FText Name = LOCTEXT("BugDetectors", "Bug detectors");
+	TSharedRef<SCheckBox> Toggle = AutopilotUI::Switch([this]()
+		{
+			const UPlaytestSubsystem* B = DetectorsBridge();
+			return !B || B->AreDetectorsEnabled();
+		},
+		[this](bool bOn)
+		{
+			if (UPlaytestSubsystem* B = DetectorsBridge())
+			{
+				B->SetDetectorsEnabled(bOn);
+			}
+		},
+		AutopilotUI::Body(TAttribute<FText>::CreateLambda([this]()
+		{
+			const UPlaytestSubsystem* B = DetectorsBridge();
+			return !B || B->AreDetectorsEnabled() ? LOCTEXT("DetectorsOn", "Bug detectors on") : LOCTEXT("DetectorsOff", "Bug detectors off");
+		}), 13.f, AutopilotColor::Text(), false, EAutopilotFont::BodyMedium), 8.f);
+	Toggle->SetToolTipText(Name);
+	TSharedRef<STextBlock> Why = AutopilotUI::Body(FText::FromString(UPlaytestSubsystem::DetectorsFixedOnWhy()), 12.f, AutopilotColor::Text3());
+	Why->SetVisibility(TAttribute<EVisibility>::CreateLambda([this]()
+	{
+		const UPlaytestSubsystem* B = DetectorsBridge();
+		return B && B->AreDetectorsFixedOn() ? EVisibility::Visible : EVisibility::Collapsed;
+	}));
+	return SettingCard(Name,
+		LOCTEXT("BugDetectorsWhat", "During gameplay, Autopilot watches for potential bugs and reports them. You can enable/disable this per-project."),
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SHorizontalBox) + SHorizontalBox::Slot().AutoWidth()
+			[
+				AutopilotUI::Greyed(TAttribute<bool>::CreateLambda([this]()
+				{
+					const UPlaytestSubsystem* B = DetectorsBridge();
+					return !(B && B->CanSetDetectors());
+				}), Toggle)
+			]
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
+		[
+			Why
+		]);
+}
+
+namespace
+{
+	/** Characters as the agent service counts them (code points: a pair of UTF-16 halves is one; a CRLF line end is
+	 *  one, as the service stores it as "\n"). */
+	int32 InstructionsLength(const FString& Text)
+	{
+		int32 N = 0;
+		for (int32 i = 0; i < Text.Len(); ++i)
+		{
+			const TCHAR C = Text[i];
+			const bool bCrOfCrlf = C == TEXT('\r') && i + 1 < Text.Len() && Text[i + 1] == TEXT('\n');
+			N += (C >= 0xDC00 && C <= 0xDFFF) || bCrOfCrlf ? 0 : 1;
+		}
+		return N;
+	}
+}
+
+TSharedRef<SWidget> SPlaytestPanel::MakeInstructions()
+{
+	// (the box as the agent service last said, or what was typed and not saved yet; saved when left. Not editable until
+	// read, nor while it can't be saved: not connected, or an agent service older than this plugin, a line under it
+	// saying to update Autopilot. Under the box: "n / 8,000 characters", then where it is saved or why it wasn't)
+	const UPlaytestSubsystem* Now = DetectorsBridge();
+	InstructionsSeen = Now ? Now->GetInstructionsRevision() : -1;
+	const FString Shown = Now ? (Now->HasInstructionsDraft() ? Now->GetInstructionsDraft() : Now->GetInstructions()) : FString();
+	TSharedRef<SWidget> Box = AutopilotUI::Box(AutopilotColor::Well(), AutopilotColor::Line(), AutopilotRadius::Plate, FMargin(12.f, 8.f, 12.f, 8.f),
+		SNew(SBox).MinDesiredHeight(6.f * 13.f * 1.55f)
+		[
+			SAssignNew(InstructionsBox, SMultiLineEditableTextBox)
+			.Style(&FAutopilotStyle::Get().GetWidgetStyle<FEditableTextBoxStyle>("Autopilot.TextBox.Bare"))
+			.HintText(LOCTEXT("InstructionsHint", "Optional"))
+			.Text(FText::FromString(Shown))
+			.AutoWrapText(true)
+			.IsReadOnly_Lambda([this]()
+			{
+				const UPlaytestSubsystem* B = DetectorsBridge();
+				return !(B && B->CanSetInstructions() && B->AreInstructionsKnown());
+			})
+			.OnTextChanged_Lambda([this](const FText& Text)
+			{
+				UPlaytestSubsystem* B = DetectorsBridge();
+				if (B && !bSettingInstructions && B->CanSetInstructions())
+				{
+					B->TypedInstructions(Text.ToString());
+				}
+			})
+			.OnTextCommitted_Lambda([this](const FText& Text, ETextCommit::Type)
+			{
+				if (UPlaytestSubsystem* B = DetectorsBridge())
+				{
+					B->SetInstructions(Text.ToString());  // (sent only when the words changed since the last read)
+				}
+			})
+		]);
+	TSharedRef<STextBlock> Count = AutopilotUI::Body(TAttribute<FText>::CreateLambda([this]()
+	{
+		const UPlaytestSubsystem* B = DetectorsBridge();
+		const int32 Len = InstructionsBox.IsValid() ? InstructionsLength(InstructionsBox->GetText().ToString()) : 0;
+		// (commas in every locale, as the other plugins: "8,000")
+		return FText::Format(LOCTEXT("InstructionsCount", "{0} / {1} characters"), FText::FromString(FString::FormatAsNumber(Len)),
+			FText::FromString(FString::FormatAsNumber(B ? B->GetInstructionsLimit() : 8000)));
+	}), 12.f, AutopilotColor::Text3());
+	TSharedRef<STextBlock> Line = AutopilotUI::Body(TAttribute<FText>::CreateLambda([this]()
+	{
+		const UPlaytestSubsystem* B = DetectorsBridge();
+		if (!B)
+		{
+			return FText::GetEmpty();
+		}
+		if (B->AreInstructionsOlder())
+		{
+			return FText::FromString(UPlaytestSubsystem::InstructionsOlderWhy());
+		}
+		if (!B->IsWelcomed())
+		{
+			return LOCTEXT("InstructionsAway", "Connect to the agent service to edit these instructions.");
+		}
+		if (!B->GetInstructionsMessage().IsEmpty())
+		{
+			return FText::Format(LOCTEXT("InstructionsNotSaved", "Not saved: {0}"), FText::FromString(B->GetInstructionsMessage()));
+		}
+		if (B->HasInstructionsDraft())
+		{
+			return LOCTEXT("InstructionsUnsaved", "Not saved yet: leave the box to save.");
+		}
+		if (!B->GetInstructionsPath().IsEmpty())
+		{
+			return FText::Format(LOCTEXT("InstructionsSavedIn", "Saved in {0}"), FText::FromString(B->GetInstructionsPath()));
+		}
+		return FText::GetEmpty();
+	}), 12.f, AutopilotColor::Text3());
+	return SettingCard(LOCTEXT("Instructions", "Instructions for Autopilot"),
+		LOCTEXT("InstructionsWhat", "How to play this game: pitfalls to avoid, the steps needed to do basic things. Autopilot's agent runs (verify, goal, explore) follow them; play, run and regress don't. Autopilot never edits them. Kept for this project by the agent service (its workflows/all.md); saved when you leave the box."),
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()[Box]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)[Count]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)[Line]);
+}
+
+UPlaytestSubsystem* SPlaytestPanel::DetectorsBridge() const
+{
+	return TestBridge.IsValid() ? TestBridge.Get() : UPlaytestSubsystem::Get();
 }
 
 TSharedRef<SWidget> SPlaytestPanel::MakeCodingAgents()
@@ -3443,6 +3896,8 @@ void SPlaytestPanel::RebuildSettings()
 	];
 	SettingsBox->AddSlot().AutoHeight().Padding(0.f, 12.f, 0.f, 0.f)[MakeDataSharing()];
 	SettingsBox->AddSlot().AutoHeight().Padding(0.f, 12.f, 0.f, 0.f)[MakeResearchAgent()];
+	SettingsBox->AddSlot().AutoHeight().Padding(0.f, 12.f, 0.f, 0.f)[MakeBugDetectors()];
+	SettingsBox->AddSlot().AutoHeight().Padding(0.f, 12.f, 0.f, 0.f)[MakeInstructions()];
 	SettingsBox->AddSlot().AutoHeight().Padding(0.f, 12.f, 0.f, 0.f)[MakeCodingAgents()];
 	SettingsBox->AddSlot().AutoHeight().Padding(0.f, 12.f, 0.f, 0.f)[MakeRemoveSection()];
 }
@@ -3643,11 +4098,11 @@ FString SPlaytestPanel::SignInLine() const
 	return TEXT("Connecting to the agent service…");
 }
 
-void SPlaytestPanel::BeginSignIn(bool bOutFirst)
+void SPlaytestPanel::BeginSignIn(bool bAnother)
 {
 	bSignInWanted = true;
 	bKeysShown = false;
-	bSignOutFirst = bOutFirst;
+	bAnotherAccount = bAnother;
 	bCreatingAccount = false;
 	bSignInSent = false;
 	bSignInConnectTried = false;
@@ -3673,7 +4128,7 @@ void SPlaytestPanel::CancelSignIn()
 		}
 	}
 	bSignInWanted = false;
-	bSignOutFirst = false;
+	bAnotherAccount = false;
 	bSignInSent = false;
 	SignInProblem.Empty();
 }
@@ -3717,9 +4172,9 @@ void SPlaytestPanel::TickSignIn()
 		SignInProblem = TEXT("This agent service can’t sign in to Aura: install it again, then try again.");
 		return;
 	}
-	B->SignInWithAura(bSignOutFirst);
+	B->SignInWithAura(bAnotherAccount);
 	bSignInWanted = false;
-	bSignOutFirst = false;
+	bAnotherAccount = false;
 	bSignInSent = true;
 }
 
@@ -3776,6 +4231,15 @@ TSharedRef<SWidget> SPlaytestPanel::MakeSignInBody(bool bCompact)
 	{
 		const FString Url = B ? B->GetSignIn().Url : FString();
 		Box->AddSlot().AutoHeight()[Progress(TEXT("Finish signing in in your browser…"), bCompact ? 13.f : 15.f)];
+		if (B && B->IsSignInForAnotherAccount())
+		{
+			// ("Use another account": Aura's page may still go on with the account the browser is signed in to)
+			Box->AddSlot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+			[
+				AutopilotUI::Body(Str(TEXT("If the page shows the wrong account, sign out of Aura in your browser, then open the sign-in page again.")),
+					12.f, AutopilotColor::Muted())
+			];
+		}
 		Box->AddSlot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
 		[
 			Well(Url, SmallButton(LOCTEXT("S_CopyLink", "Copy link"), "Autopilot.Button.Quiet", FOnClicked::CreateSP(this, &SPlaytestPanel::OnCopy, Url)))
@@ -5013,14 +5477,16 @@ TSharedRef<SWidget> SPlaytestPanel::MakeServiceLine()
 	}
 	return Line;
 }
-FPlaytestAccount SPlaytestPanel::ShownAccount() const
+const FPlaytestAccount& SPlaytestPanel::ShownAccount() const
 {
+	// (by reference: it is read several times per paint and holds the run box's whole model list)
 	if (TestAccount.IsSet())
 	{
 		return TestAccount.GetValue();
 	}
+	static const FPlaytestAccount None;
 	const UPlaytestSubsystem* B = UPlaytestSubsystem::Get();
-	return B ? B->GetAccount() : FPlaytestAccount();
+	return B ? B->GetAccount() : None;
 }
 
 FString SPlaytestPanel::AccountKey() const

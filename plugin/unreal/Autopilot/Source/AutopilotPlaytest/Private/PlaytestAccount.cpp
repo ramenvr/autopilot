@@ -50,6 +50,56 @@ namespace
 		return Bill;
 	}
 
+	/** The objects of Json's array Field (an entry that isn't one is skipped). */
+	TArray<TSharedPtr<FJsonObject>> ObjectsOf(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+	{
+		TArray<TSharedPtr<FJsonObject>> Out;
+		const TArray<TSharedPtr<FJsonValue>>* List = nullptr;
+		if (!Json.IsValid() || !Json->TryGetArrayField(Field, List) || !List)
+		{
+			return Out;
+		}
+		for (const TSharedPtr<FJsonValue>& Value : *List)
+		{
+			const TSharedPtr<FJsonObject>* Item = nullptr;
+			if (Value.IsValid() && Value->TryGetObject(Item) && Item && Item->IsValid())
+			{
+				Out.Add(*Item);
+			}
+		}
+		return Out;
+	}
+
+	/** The texts of Json's array Field, trimmed, each once (an entry that isn't text, or is blank, is skipped). */
+	TArray<FString> TextsOf(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+	{
+		TArray<FString> Out;
+		const TArray<TSharedPtr<FJsonValue>>* List = nullptr;
+		if (!Json.IsValid() || !Json->TryGetArrayField(Field, List) || !List)
+		{
+			return Out;
+		}
+		for (const TSharedPtr<FJsonValue>& Value : *List)
+		{
+			FString Text;
+			if (Value.IsValid() && Value->TryGetString(Text) && !Text.TrimStartAndEnd().IsEmpty())
+			{
+				Out.AddUnique(Text.TrimStartAndEnd());
+			}
+		}
+		return Out;
+	}
+
+	bool BoolOf(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field, bool bDefault)
+	{
+		bool bValue = bDefault;
+		if (Json.IsValid())
+		{
+			Json->TryGetBoolField(Field, bValue);
+		}
+		return bValue;
+	}
+
 	/** "2026-10-01" as its year, month and day; false when it isn't one. */
 	bool DayOf(const FString& Text, int32& Year, int32& Month, int32& Day)
 	{
@@ -143,8 +193,152 @@ namespace PlaytestAccount
 			const bool bWeb = Url.StartsWith(TEXT("https://")) || Url.StartsWith(TEXT("http://"));
 			Account.AddCreditsUrl = !Account.OutOfCredits.IsEmpty() && bWeb ? Url : FString();
 		}
+		// The run box's Model dropdown (none from an older agent service, nor on Aura's own plugin's connection)
+		const TSharedPtr<FJsonObject>* Choices = nullptr;
+		if (Message->TryGetObjectField(TEXT("run_choices"), Choices) && Choices && ParseRunChoices(*Choices, Account.RunChoices)
+			&& Account.Mode == TEXT("aura") && !Account.RunChoices.bAuraList)
+		{
+			// (through Aura with no list, the one item is Autopilot's own: its pair asks Aura for no model)
+			for (FPlaytestRunModel& Item : Account.RunChoices.Items)
+			{
+				Item.bOwn = true;
+			}
+			Account.RunChoices.Chosen.bOwn = Account.RunChoices.Chosen.IsSet();
+		}
 		Out = Account;
 		return true;
+	}
+
+	bool ParseRunChoices(const TSharedPtr<FJsonObject>& Json, FPlaytestRunChoices& Out)
+	{
+		if (!Json.IsValid())
+		{
+			return false;
+		}
+		FPlaytestRunChoices Choices;
+		Choices.bOffered = true;
+		Choices.bCommandLine = BoolOf(Json, TEXT("command_line"), false);
+		const TArray<TSharedPtr<FJsonValue>>* Listed = nullptr;
+		Choices.bAuraList = Json->TryGetArrayField(TEXT("models"), Listed) && Listed;
+		if (Choices.bAuraList)
+		{
+			// Aura's list: Autopilot's own first, then Aura's chat models, each with the agents that play it here
+			for (const TSharedPtr<FJsonObject>& Entry : ObjectsOf(Json, TEXT("models")))
+			{
+				FPlaytestRunModel Item;
+				Item.Model = StringOf(Entry, TEXT("id"));
+				Item.Label = StringOf(Entry, TEXT("label"));
+				Item.Agents = TextsOf(Entry, TEXT("agents"));
+				Item.bOwn = BoolOf(Entry, TEXT("own"), false);
+				Item.bPlayable = BoolOf(Entry, TEXT("playable"), false) && Item.Agents.Num() > 0;
+				Item.Reason = StringOf(Entry, TEXT("reason"));
+				if (Item.Model.IsEmpty() || Choices.Items.Num() >= MaxRunModels)
+				{
+					continue;
+				}
+				Item.Agent = Item.Agents.Num() > 0 ? Item.Agents[0] : FString();
+				Item.Label = Item.Label.IsEmpty() ? Item.Model : Item.Label;
+				Choices.Items.Add(Item);
+			}
+		}
+		else
+		{
+			// Each agent with its models: "<model> · <agent>" when more than one agent is offered
+			const TArray<TSharedPtr<FJsonObject>> Agents = ObjectsOf(Json, TEXT("agents"));
+			for (const TSharedPtr<FJsonObject>& Agent : Agents)
+			{
+				const FString Id = StringOf(Agent, TEXT("id"));
+				const FString AgentLabel = StringOf(Agent, TEXT("label"));
+				for (const TSharedPtr<FJsonObject>& Model : ObjectsOf(Agent, TEXT("models")))
+				{
+					FPlaytestRunModel Item;
+					Item.Agent = Id;
+					Item.Agents = { Id };
+					Item.Model = StringOf(Model, TEXT("id"));
+					Item.bOwn = BoolOf(Model, TEXT("own"), false);
+					const FString Label = StringOf(Model, TEXT("label"));
+					Item.Label = Label.IsEmpty() ? Item.Model : Label;
+					if (Agents.Num() > 1)
+					{
+						Item.Label += TEXT(" · ") + (AgentLabel.IsEmpty() ? Id : AgentLabel);
+					}
+					if (!Id.IsEmpty() && !Item.Model.IsEmpty() && Choices.Items.Num() < MaxRunModels)
+					{
+						Choices.Items.Add(Item);
+					}
+				}
+			}
+		}
+		const TSharedPtr<FJsonObject>* Chosen = nullptr;
+		if (Json->TryGetObjectField(TEXT("chosen"), Chosen) && Chosen && Chosen->IsValid())
+		{
+			Choices.Chosen.Agent = StringOf(*Chosen, TEXT("agent"));
+			Choices.Chosen.Model = StringOf(*Chosen, TEXT("model"));
+			Choices.Chosen.bOwn = BoolOf(*Chosen, TEXT("own"), false);
+		}
+		Out = Choices;
+		return true;
+	}
+
+	int32 FindRunModel(const FPlaytestRunChoices& Choices, const FPlaytestRunPick& Pick)
+	{
+		if (!Pick.IsSet())
+		{
+			return INDEX_NONE;
+		}
+		for (int32 i = 0; i < Choices.Items.Num(); ++i)
+		{
+			const FPlaytestRunModel& Item = Choices.Items[i];
+			// (Autopilot's own kept is the own entry whatever its id now, as the agent service reads it; the own entry
+			// and one of Aura's may share an id: the own flag tells them apart, also before Aura's list comes)
+			const bool bOwnBoth = Item.bOwn && Pick.bOwn;
+			const bool bSame = bOwnBoth || (Item.Model == Pick.Model && Item.bOwn == Pick.bOwn);
+			if (Item.bPlayable && Item.Agents.Contains(Pick.Agent) && bSame)
+			{
+				return i;
+			}
+		}
+		return INDEX_NONE;
+	}
+
+	int32 StartRunModel(const FPlaytestRunChoices& Choices, const FPlaytestRunPick& Project, bool bPickedHere, bool& bOutProjectMissing)
+	{
+		bOutProjectMissing = false;
+		// (the run box's pick wins over serve's --model, which wins over a pick remembered: this project's or the machine's)
+		if (Project.IsSet() && (bPickedHere || !Choices.bCommandLine))
+		{
+			const int32 Found = FindRunModel(Choices, Project);
+			if (Found != INDEX_NONE)
+			{
+				return Found;
+			}
+			bOutProjectMissing = true;
+		}
+		const int32 Found = FindRunModel(Choices, Choices.Chosen);
+		if (Found != INDEX_NONE)
+		{
+			return Found;
+		}
+		return Choices.Items.IndexOfByPredicate([](const FPlaytestRunModel& Item) { return Item.bPlayable; });
+	}
+
+	FPlaytestRunPick PickOf(const FPlaytestRunModel& Item)
+	{
+		FPlaytestRunPick Pick;
+		Pick.Agent = Item.Agent;
+		Pick.Model = Item.Model;
+		Pick.bOwn = Item.bOwn;
+		return Pick;
+	}
+
+	void AddRunPick(const TSharedRef<FJsonObject>& Frame, const FPlaytestRunChoices& Choices, const FPlaytestRunModel& Item)
+	{
+		Frame->SetStringField(TEXT("agent"), Item.Agent);
+		Frame->SetStringField(TEXT("model"), Item.Model);
+		if (Choices.bAuraList || Item.bOwn)
+		{
+			Frame->SetBoolField(TEXT("own"), Item.bOwn);
+		}
 	}
 
 	const TArray<FString>& CodingAgents()

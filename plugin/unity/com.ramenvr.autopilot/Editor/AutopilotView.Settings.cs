@@ -1,7 +1,7 @@
 // The Autopilot window's Settings page: how Autopilot runs (the account card: Aura, the Aura app, BYOK, or not set up,
 // from the agent service's account frame and preferences.json), this project's runs and, for runs through Aura, what
 // Autopilot billed (the project's total and run by run), whether runs' data is shared, whether runs use the research
-// agent, how to run Autopilot from the user's own Claude Code or Codex, and Remove Autopilot (AutopilotView.Remove.cs;
+// agent, whether the game's bug detectors run for this project, the Design brief and Instructions for Autopilot, how to run Autopilot from the user's own Claude Code or Codex, and Remove Autopilot (AutopilotView.Remove.cs;
 // AutopilotView.cs has the rest of the window).
 
 using System;
@@ -28,7 +28,8 @@ namespace Autopilot.Playtest.Editor
             var prefs = Preferences.Current;
             return $"settings|{Wide}|{AutopilotUsage.Version}|{SelectedId}|{share}|{research}|{client != null && client.Connected}|{client != null && client.RunActive}|" +
                    $"{client?.AccountVersion}|{client != null && client.CanSignIn}|{SigningIn}|{signOutConfirm}|{setupProblem}|{prefs.Access}|{PlaytestSettings.Get().UseWithAura}|{removeConfirm}|" +
-                   $"{AgentService.Current}|{AgentService.Version}|{PlaytestSettings.Get().ShowPolicyLog}";
+                   $"{AgentService.Current}|{AgentService.Version}|{PlaytestSettings.Get().ShowPolicyLog}|{client == null || client.BugDetectors}|{client != null && client.CanSetBugDetectors}|" +
+                   $"{client?.InstructionsVersion}|{client != null && client.CanSetInstructions}";
         }
 
         void BuildSettings()
@@ -44,7 +45,9 @@ namespace Autopilot.Playtest.Editor
             box.Add(UsageCard());
             box.Add(SharingCard());
             box.Add(ResearchCard());
+            box.Add(DetectorsCard());
             box.Add(BriefCard());
+            box.Add(InstructionsCard());
             box.Add(PolicyLogCard());
             box.Add(AssistantsCard());
             box.Add(RemoveCard());
@@ -122,7 +125,7 @@ namespace Autopilot.Playtest.Editor
         /// <summary>The words beside the sharing switch, as it is now: "Data sharing on" / "Data sharing off".</summary>
         public static string ShareState(bool on) => on ? "Data sharing on" : "Data sharing off";
 
-        /// <summary>A setting's card (Share runs, Research agent, Autopilot in Claude Code &amp; Codex): its title
+        /// <summary>A setting's card (Share runs, Research agent, Bug detectors, Autopilot in Claude Code &amp; Codex): its title
         /// (mono capitals), the line under it (as the sharing text: small, t-sec2), then its control (the box
         /// returned), the same gaps in each (.setting in Autopilot.uss).</summary>
         static VisualElement SettingCard(string title, string line, string classes, out VisualElement control)
@@ -165,18 +168,18 @@ namespace Autopilot.Playtest.Editor
         public static string ResearchState(bool on) => on ? "Research agent on" : "Research agent off";
 
         /// <summary>What the research agent switch shows: the user's choice (preferences.json's research_agent) when
-        /// made; else what the agent service does by default: off for runs through the Aura app (Use with Aura), on
-        /// for this plugin's own agent service (signed in to Aura or with the user's own keys).</summary>
-        public static bool ResearchShown(bool? chosen, bool useWithAura)
+        /// made; else what the agent service does by default: on, for runs through the Aura app (Use with Aura) and
+        /// for this plugin's own agent service (signed in to Aura or with the user's own keys) alike.</summary>
+        public static bool ResearchShown(bool? chosen)
         {
-            return chosen ?? !useWithAura;
+            return chosen ?? true;
         }
 
         /// <summary>Whether runs use the research agent (ResearchShown): the sharing card's look, its switch.</summary>
         VisualElement ResearchCard()
         {
             var card = SettingCard(ResearchTitle, ResearchLine, "research", out var control);
-            control.Add(ResearchSwitch(ResearchShown(Preferences.Current.ResearchAgent, PlaytestSettings.Get().UseWithAura), SetResearch));
+            control.Add(ResearchSwitch(ResearchShown(Preferences.Current.ResearchAgent), SetResearch));
             return card;
         }
 
@@ -190,6 +193,57 @@ namespace Autopilot.Playtest.Editor
             toggle.RegisterValueChangedCallback(e =>
             {
                 toggle.text = ResearchState(e.newValue);
+                changed(e.newValue);
+            });
+            return toggle;
+        }
+
+        public const string DetectorsTitle = "Bug detectors";
+        public const string DetectorsLine = "During gameplay, Autopilot watches for potential bugs and reports them. You can enable/disable this per-project.";
+
+        /// <summary>The words beside the bug detectors switch, as it is now: "Bug detectors on" / "Bug detectors
+        /// off".</summary>
+        public static string DetectorsState(bool on) => on ? "Bug detectors on" : "Bug detectors off";
+
+        /// <summary>Whether the game's detectors run for this project: the sharing card's look, its switch, showing what
+        /// the agent service's last memory_state said (PlaytestClient.BugDetectors; on until one says otherwise). The
+        /// agent service keeps it (the project's detectors.json), so it is greyed while not connected, still showing
+        /// the last one said; flipped, it is sent at once, a run going on included. Connected to an agent service older
+        /// than this plugin, which can't turn them off (PlaytestClient.BugDetectorsFixedOn): greyed and on (it runs
+        /// them), a line under it saying why. Flipped while it can't be, it goes back to what it showed.</summary>
+        static VisualElement DetectorsCard()
+        {
+            var card = SettingCard(DetectorsTitle, DetectorsLine, "detectors", out var control);
+            var client = EditorHost.Client;
+            Toggle toggle = null;
+            toggle = DetectorsSwitch(client == null || client.BugDetectors, on =>
+            {
+                var c = EditorHost.Client;
+                c?.SetBugDetectors(on);
+                var shown = c == null || c.BugDetectors;
+                if (toggle.value != shown)
+                {
+                    toggle.SetValueWithoutNotify(shown);
+                    toggle.text = DetectorsState(shown);
+                }
+            });
+            toggle.SetEnabled(client != null && client.CanSetBugDetectors);
+            control.Add(toggle);
+            if (client != null && client.BugDetectorsFixedOn)
+                control.Add(Para(PlaytestClient.BugDetectorsFixedOnWhy, "small t-sec2 detectors-why"));
+            return card;
+        }
+
+        /// <summary>The bug detectors switch, as the sharing one: its words (DetectorsState) right of the pill;
+        /// <paramref name="changed"/> gets each new value.</summary>
+        public static Toggle DetectorsSwitch(bool on, Action<bool> changed)
+        {
+            var toggle = Switch(DetectorsState(on), on);
+            toggle.AddToClassList("detectors-toggle");
+            toggle.tooltip = DetectorsTitle;
+            toggle.RegisterValueChangedCallback(e =>
+            {
+                toggle.text = DetectorsState(e.newValue);
                 changed(e.newValue);
             });
             return toggle;
@@ -213,6 +267,60 @@ namespace Autopilot.Playtest.Editor
             field.AddToClassList("brief-field");
             control.Add(field);
             return card;
+        }
+
+        public const string InstructionsTitle = "Instructions for Autopilot";
+        public const string InstructionsLine = "How to play this game: pitfalls to avoid, the steps needed to do basic things. Autopilot's agent runs (verify, goal, explore) follow them; play, run and regress don't. Autopilot never edits them. Kept for this project by the agent service (its workflows/all.md); saved when you leave the box.";
+        // (under the box: not connected; and typed, not saved yet; the same words in every plugin)
+        public const string InstructionsAway = "Connect to the agent service to edit these instructions.";
+        public const string InstructionsUnsaved = "Not saved yet: leave the box to save.";
+
+        /// <summary>Instructions for Autopilot: the project's workflows/all.md, read through the agent service
+        /// (PlaytestClient.Instructions; read again when the page opens) and saved when the box is left, if its words
+        /// changed (SetInstructions), with its count and a line: to update Autopilot, to connect, why a save was refused,
+        /// not saved yet, or where it is. What was typed and not saved stays in the box (PlaytestClient.InstructionsDraft),
+        /// a refused save's too. Not connected, or not read yet: greyed. An agent service older than this plugin
+        /// (PlaytestClient.InstructionsOlder): greyed, saying to update Autopilot.</summary>
+        static VisualElement InstructionsCard()
+        {
+            var card = SettingCard(InstructionsTitle, InstructionsLine, "instructions", out var control);
+            var client = EditorHost.Client;
+            var limit = client?.InstructionsLimit ?? 8000;
+            var count = Para("", "small t-sec2 instructions-count");
+            void Counted(string v) => count.text = string.Format(CultureInfo.InvariantCulture, "{0:N0} / {1:N0} characters", Characters(v), limit);
+            TextField field = null;
+            field = Field(client?.InstructionsDraft ?? client?.Instructions ?? "", true, v =>
+            {
+                EditorHost.Client?.TypedInstructions(v);
+                Counted(v);
+            }, "Optional");
+            field.AddToClassList("brief-field");
+            field.AddToClassList("instructions-field");
+            field.RegisterCallback<FocusOutEvent>(_ => EditorHost.Client?.SetInstructions(field.value));
+            field.SetEnabled(client != null && client.CanSetInstructions && client.InstructionsKnown);
+            Counted(field.value);
+            control.Add(field);
+            control.Add(count);
+            if (client != null && client.InstructionsOlder)
+                control.Add(Para(PlaytestClient.InstructionsOlderWhy, "small t-sec2 instructions-why"));
+            else if (client == null || !client.Connected)
+                control.Add(Para(InstructionsAway, "small t-sec2 instructions-why"));
+            else if (client.InstructionsMessage != "")
+                control.Add(Para("Not saved: " + client.InstructionsMessage, "small t-sec2 instructions-why"));
+            else if (client.InstructionsDraft != null)
+                control.Add(Para(InstructionsUnsaved, "small t-sec2 instructions-why"));
+            else if (client.InstructionsPath != "")
+                control.Add(Para("Saved in " + client.InstructionsPath, "small t-sec2 instructions-path"));
+            return card;
+        }
+
+        /// <summary>Characters as the agent service counts them (code points: a pair of UTF-16 halves is one).</summary>
+        static int Characters(string v)
+        {
+            var n = 0;
+            foreach (var ch in v ?? "")
+                if (!char.IsLowSurrogate(ch)) n++;
+            return n;
         }
 
         public const string PolicyLogTitle = "Policy log";

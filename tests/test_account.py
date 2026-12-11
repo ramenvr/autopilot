@@ -42,7 +42,7 @@ def test_the_account_says_how_runs_go(monkeypatch, own_preferences):
     monkeypatch.setattr(aura, "client_session", lambda *a, **k: (None, None))
     assert account.state() == {"type": "account", "mode": "none", "signed_in": False, "email": None,
                                "keys": {"decision": None, "llm": None}, "coding_agent": "opencode",
-                               "llm_provider": "anthropic"}
+                               "llm_provider": "anthropic", "share_data": True}
     monkeypatch.setenv("TYPESAFE_API_KEY", "ts-123456789a91f")
     s = account.state()
     assert s["mode"] == "own_keys" and s["keys"] == {"decision": "••••a91f", "llm": None}
@@ -77,6 +77,28 @@ def test_a_sign_in_the_plugin_asks_for_is_done_here_and_reported(monkeypatch, ow
     assert link.frames("aura_sign_in")[0]["url"].startswith(f"{aura.DEFAULT_URL}/auth/cli?") and opened
     assert link.frames("account")[-1]["signed_in"]
     assert not any("token" in json.dumps(f) for f in link.sent)  # (the plugin never sees a token)
+
+
+def test_use_another_account_asks_aura_s_page_for_the_account(monkeypatch, own_preferences):
+    """The plugins' "Use another account" sends another_account: true; a plain sign-in, or a field that isn't true,
+    goes on as before."""
+    monkeypatch.delenv("AUTOPILOT_AURA_URL", raising=False)
+    monkeypatch.setattr(aura, "client_session", lambda *a, **k: (None, None))
+    asked = []
+
+    def sign_in(server, open_browser=None, say=None, cancelled=None, choose_account=False, **k):
+        asked.append(choose_account)
+        return {"access_token": "a", "refresh_token": "r", "expires_at": time.time() + 3600, "email": "b@game.test"}
+
+    monkeypatch.setattr(aura_login, "sign_in", sign_in)
+    for frame in ({"type": "aura_sign_in", "another_account": True}, {"type": "aura_sign_in"},
+                  {"type": "aura_sign_in", "another_account": "yes"}):
+        link = Link()
+        flow = account.SignIn(link)
+        assert account.handle(link, frame, flow)
+        flow.thread.join(5)
+        assert link.frames("aura_sign_in")[-1]["state"] == "signed_in"
+    assert asked == [True, False, False]
 
 
 def test_a_sign_in_cancelled_in_the_editor_or_failing_says_why(monkeypatch):
@@ -136,10 +158,11 @@ def test_signing_out_forgets_the_sign_in_for_every_editor(monkeypatch, own_prefe
     link = Link()
     account.handle(link, {"type": "aura_sign_out"}, account.SignIn(link))
     assert aura_login.saved(aura.DEFAULT_URL) is None
-    assert link.frames("account")[-1] == {"type": "account", "mode": "aura", "signed_in": False, "email": None,
-                                          "bill": None, "out_of_credits": None,
-                                          "keys": {"decision": None, "llm": None},
-                                          "coding_agent": "opencode", "llm_provider": "anthropic"}
+    frame = dict(link.frames("account")[-1])
+    assert frame.pop("run_choices")["agents"]  # (the run box's agents and models: tests/test_run_choice.py)
+    assert frame == {"type": "account", "mode": "aura", "signed_in": False, "email": None, "bill": None,
+                     "out_of_credits": None, "keys": {"decision": None, "llm": None}, "coding_agent": "opencode",
+                     "llm_provider": "anthropic", "share_data": True}
 
 
 def test_the_period_s_bill_is_asked_of_aura_in_the_background_and_told_again(monkeypatch, own_preferences,
@@ -338,3 +361,157 @@ def test_the_coding_agent_decides_the_llm_provider(tmp_path):
 
 def test_other_frames_are_left_to_the_serve_loop():
     assert not account.handle(Link(), {"type": "start"}, account.SignIn(Link()))
+
+
+def test_a_plugin_without_files_saves_the_setup_through_the_agent_service(monkeypatch, own_preferences, tmp_path):
+    """Roblox Studio's plugin can't write Autopilot/'s files: its first-run setup sends them (save_setup), and they are
+    saved as the other plugins save them: preferences.json merged, autopilot.env's lines replaced, the rest kept."""
+    env = tmp_path / "autopilot.env"
+    env.write_text("AUTOPILOT_AURA_SERVER=https://staging.test\nAUTOPILOT_AGENT=codex\nTYPESAFE_API_KEY=old\n")
+    own_preferences.write_text(json.dumps({"share_data": True, "other": 1}))
+    monkeypatch.setattr(account, "_user_env_path", lambda: str(env))
+    monkeypatch.setattr(account, "_from_user_env", {})
+    for name in ("TYPESAFE_API_KEY", "AUTOPILOT_AGENT", "AUTOPILOT_OPENCODE_PROVIDER", "OPENROUTER_API_KEY",
+                 "AUTOPILOT_AURA_URL", "AUTOPILOT_AURA_SERVER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(aura, "client_session", lambda *a, **k: (None, None))
+    link = Link()
+    link.loopback = True
+    assert account.handle(link, {"type": "save_setup", "access": "own_keys", "share": False, "coding_agent": "opencode",
+                                 "llm_provider": "openrouter", "keys": {"decision": "ts-1234567890ab",
+                                                                        "llm": "or-abcdefgh9876"}}, None)
+    assert link.frames("setup_saved") == [{"type": "setup_saved", "ok": True}]
+    lines = env.read_text().splitlines()
+    assert "AUTOPILOT_AURA_SERVER=https://staging.test" in lines
+    assert {"AUTOPILOT_AGENT=opencode", "AUTOPILOT_OPENCODE_PROVIDER=openrouter", "TYPESAFE_API_KEY=ts-1234567890ab",
+            "OPENROUTER_API_KEY=or-abcdefgh9876"} <= set(lines)
+    assert "TYPESAFE_API_KEY=old" not in lines and "AUTOPILOT_AGENT=codex" not in lines
+    prefs = json.loads(own_preferences.read_text())
+    assert prefs == {"share_data": False, "other": 1, "version": 1, "onboarded": True, "access": "own_keys"}
+    state = link.frames("account")[-1]
+    assert state["mode"] == "own_keys" and state["keys"] == {"decision": "••••90ab", "llm": "••••9876"}
+    assert state["coding_agent"] == "opencode" and state["llm_provider"] == "openrouter"
+    # A key left out keeps its line; a bad one is refused and nothing changes; another machine's editor can't save
+    assert account.save_setup({"access": "own_keys", "coding_agent": "claude", "keys": {}}) == (True, None)
+    assert "TYPESAFE_API_KEY=ts-1234567890ab" in env.read_text() and "AUTOPILOT_AGENT=claude" in env.read_text()
+    assert account.save_setup({"access": "own_keys", "keys": {"llm": "has space"}})[0] is False
+    assert account.save_setup({"access": "maybe"})[0] is False
+    far = Link()
+    far.loopback = False
+    account.handle(far, {"type": "save_setup", "access": "aura"}, None)
+    assert far.frames("setup_saved")[0]["ok"] is False
+    assert json.loads(own_preferences.read_text())["access"] == "own_keys"
+
+
+def test_a_plugin_s_account_frame_keeps_every_older_field_as_it_was(monkeypatch, own_preferences):
+    """The run box's choices (run_choices) are one field more on a plugin's account frame, the last: an older plugin
+    reads every field it knew, as before, in every mode."""
+    from autopilot import run_choice
+
+    monkeypatch.delenv("AUTOPILOT_AURA_URL", raising=False)
+    monkeypatch.setattr(aura, "client_session", lambda *a, **k: (None, None))
+    monkeypatch.setattr(aura, "bun_ready", lambda: True)
+    monkeypatch.setattr(aura, "codex_ready", lambda: True)
+    monkeypatch.setattr(run_choice, "claude_ready", lambda: True)
+    monkeypatch.setattr(run_choice, "_cli_model", None)
+    for name in ("TYPESAFE_API_KEY", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    opus = {"id": "claude-opus-5-5", "label": "Claude Opus 5.5"}
+    none = {"type": "account", "keys": {"decision": None, "llm": None}, "coding_agent": "opencode",
+            "llm_provider": "anthropic", "share_data": True, "mode": "none", "signed_in": False, "email": None,
+            # (no key yet: Claude Code alone, on the user's own Claude Code sign-in)
+            "run_choices": {"agents": [{"id": "claude", "label": "Claude Code", "models": [opus]}],
+                            "chosen": {"agent": "claude", "model": "claude-opus-5-5"}}}
+    own = {"type": "account", "keys": {"decision": "••••a91f", "llm": "••••0001"}, "coding_agent": "opencode",
+           "llm_provider": "anthropic", "share_data": False, "mode": "own_keys", "signed_in": False, "email": None,
+           "run_choices": {"agents": [{"id": "opencode", "label": "OpenCode", "models": [opus]},
+                                      {"id": "claude", "label": "Claude Code", "models": [opus]}],
+                           "chosen": {"agent": "opencode", "model": "claude-opus-5-5"}}}
+    through_aura = {"type": "account", "keys": {"decision": "••••a91f", "llm": "••••0001"}, "coding_agent": "opencode",
+                    "llm_provider": "anthropic", "share_data": True, "mode": "aura", "signed_in": False, "email": None,
+                    "bill": None, "out_of_credits": None,
+                    "run_choices": {"agents": [{"id": "claude", "label": "Claude Code", "models": [opus]}],
+                                    "chosen": {"agent": "claude", "model": "claude-opus-5-5"}}}
+    for prefs, expected in (({}, none), ({"access": "own_keys", "share_data": False}, own),
+                            ({"access": "aura"}, through_aura)):
+        own_preferences.write_text(json.dumps(prefs))
+        link = Link()
+        account.send_state(link)
+        sent = link.frames("account")[-1]
+        # (the first mode has no key; the two after it have both, set once the first is checked)
+        assert sent == expected and list(sent) == list(expected) and list(sent)[-1] == "run_choices"
+        monkeypatch.setenv("TYPESAFE_API_KEY", "ts-123456789a91f")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-dummy-0001")
+
+
+def test_a_start_frame_without_an_agent_or_model_plays_as_before(monkeypatch, own_preferences, tmp_path):
+    """Nothing remembered and no agent or model in the start frame: the setup's agent (AUTOPILOT_AGENT) and serve's
+    --model, as before."""
+    from autopilot import cli
+
+    monkeypatch.delenv("AUTOPILOT_AURA_URL", raising=False)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "ts-123456789a91f")
+    monkeypatch.setattr(cli.codexmod, "MEMORY", str(tmp_path / "memory"))
+    monkeypatch.setattr(cli, "prepare", lambda link, *a, **k: ("Farm", object()))
+    monkeypatch.setattr(cli.runtime, "jev_client", lambda: None)
+    played = []
+
+    def select(name=None):
+        return types.SimpleNamespace(implement=lambda *a, model=None, **k: played.append((name, model)) or {
+            "outcome": "achieved", "summary": "", "evidence": []})
+
+    monkeypatch.setattr(cli.agents, "select", select)
+    link = Link()
+    link.hello, link.mode = {"project": "Farm", "share": False}, None
+    link.status = lambda text: None
+    for choice in ({}, None):  # (the serve loop's start frame, and every other caller of run_prompt)
+        assert cli.run_prompt(link, "Sell three crops", model="the-model-flag", choice=choice) == 0
+    assert played == [(None, "the-model-flag")] * 2
+
+
+FETCH_MODELS = account.fetch_models  # (the real one: conftest's no_aura_bill stands in for it in every test)
+
+
+def test_aura_s_model_list_is_asked_with_the_sign_in_and_every_failure_is_no_list(monkeypatch):
+    """GET /api/autopilot/models with the session, as the bill: ("ok", the list) when Aura gives one; ("missing", why)
+    for an older Aura server without the route (404); ("later", why) for anything else."""
+    import requests
+
+    monkeypatch.setattr(aura, "client_session", lambda *a, **k: (None, None))
+    asked = []
+
+    class Http:
+        def __init__(self, status=200, body=None, error=None):
+            self.status, self.body, self.error = status, body, error
+
+        def get(self, url, headers=None, timeout=None):
+            asked.append((url, headers, timeout))
+            if self.error:
+                raise self.error
+            body = self.body
+
+            def json():
+                if isinstance(body, Exception):
+                    raise body
+                return body
+
+            return types.SimpleNamespace(status_code=self.status, json=json)
+
+    listed = {"models": [{"key": "auto", "displayName": "Auto", "agents": ["claude"], "playable": True}]}
+    kind, why = FETCH_MODELS(http=Http(200, listed))
+    assert kind == "refused" and not asked  # (signed out: Aura isn't asked)
+    aura_login.save(aura.DEFAULT_URL, {"access_token": "a", "refresh_token": "r", "expires_at": time.time() + 3600})
+    assert FETCH_MODELS(http=Http(200, listed)) == ("ok", [{"key": "auto", "label": "Auto", "agents": ["claude"],
+                                                            "playable": True}])
+    assert asked[-1] == (f"{aura.DEFAULT_URL}/api/autopilot/models", {"Authorization": "Bearer a"},
+                         account.MODELS_TIMEOUT)  # (no app version is sent)
+    assert FETCH_MODELS(http=Http(404, {"error": "Not found"}))[0] == "missing"
+    assert FETCH_MODELS(http=Http(401, {"error": "no"}))[0] == "refused"  # (the list goes with the session)
+    for http in (Http(503, {"code": "UNAVAILABLE", "retryable": True}), Http(500, {}), Http(200, {"models": "all"}),
+                 Http(200, ValueError("not JSON")), Http(error=requests.Timeout("slow")),
+                 Http(error=requests.ConnectionError("down")), Http(error=OSError("raw"))):
+        kind, why = FETCH_MODELS(http=http)
+        assert kind == "later" and why, (http.status, http.body, http.error)
+    assert FETCH_MODELS(http=Http(200, {"models": []})) == ("later", "an empty list")
+    aura_login.forget(aura.DEFAULT_URL)
+    assert FETCH_MODELS(http=Http(200, listed))[0] == "refused"  # (signed out)

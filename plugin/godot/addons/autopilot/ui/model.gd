@@ -191,6 +191,126 @@ static func run_of(text: String, time_limit: int) -> Dictionary:
 	return {"kind": "auto", "prompt": text.strip_edges(), "time_limit_minutes": time_limit}
 
 
+## The run box's Model dropdown (the account frame's run_choices, autopilot/run_choice.py), as the Unreal plugin reads it:
+## the most entries kept from one frame.
+const MAX_RUN_MODELS := 250
+
+
+## The account frame's run_choices as the dropdown uses them: {"offered", "aura_list", "command_line", "items": [{"agent",
+## "agents", "model", "label", "own", "playable", "reason"}], "chosen": {"agent", "model", "own"} or {}}. Not offered (no
+## dropdown) without run_choices: an older agent service, or Aura's own plugin's connection. With Aura's list: its
+## entries in its order (Autopilot's own first); else each agent's models ("<model> · <agent>" when more than one agent
+## is offered). Through Aura with no list, the one item is Autopilot's own (its pair asks Aura for no model).
+static func run_choices_of(account: Dictionary) -> Dictionary:
+	var out := {"offered": false, "aura_list": false, "command_line": false, "items": [], "chosen": {}}
+	var rc = account.get("run_choices")
+	if typeof(rc) != TYPE_DICTIONARY:
+		return out
+	out.offered = true
+	out.command_line = rc.get("command_line") == true
+	var listed = rc.get("models")
+	out.aura_list = typeof(listed) == TYPE_ARRAY
+	if out.aura_list:
+		for e in listed:
+			if typeof(e) != TYPE_DICTIONARY or _text(e.get("id")) == "" or out.items.size() >= MAX_RUN_MODELS:
+				continue
+			var agents := _texts(e.get("agents"))
+			var label := _text(e.get("label"))
+			out.items.append({"agent": agents[0] if not agents.is_empty() else "", "agents": agents, "model": _text(e.get("id")),
+				"label": label if label != "" else _text(e.get("id")), "own": e.get("own") == true,
+				"playable": e.get("playable") == true and not agents.is_empty(), "reason": _text(e.get("reason"))})
+	else:
+		var agents: Array = rc.get("agents") if typeof(rc.get("agents")) == TYPE_ARRAY else []
+		agents = agents.filter(func(a): return typeof(a) == TYPE_DICTIONARY)
+		for a in agents:
+			var id := _text(a.get("id"))
+			var models: Array = a.get("models") if typeof(a.get("models")) == TYPE_ARRAY else []
+			for m in models:
+				if typeof(m) != TYPE_DICTIONARY or id == "" or _text(m.get("id")) == "" or out.items.size() >= MAX_RUN_MODELS:
+					continue
+				var label := _text(m.get("label"))
+				label = label if label != "" else _text(m.get("id"))
+				if agents.size() > 1:
+					label += " · " + (_text(a.get("label")) if _text(a.get("label")) != "" else id)
+				out.items.append({"agent": id, "agents": [id], "model": _text(m.get("id")), "label": label,
+					"own": m.get("own") == true, "playable": true, "reason": ""})
+	var chosen = rc.get("chosen")
+	if typeof(chosen) == TYPE_DICTIONARY:
+		out.chosen = {"agent": _text(chosen.get("agent")), "model": _text(chosen.get("model")), "own": chosen.get("own") == true}
+	if account.get("mode") == "aura" and not out.aura_list:
+		for item in out.items:
+			item.own = true
+		if not out.chosen.is_empty():
+			out.chosen.own = true
+	return out
+
+
+static func _text(v) -> String:
+	return v if typeof(v) == TYPE_STRING else ""
+
+
+static func _texts(v) -> Array:
+	var out := []
+	if typeof(v) == TYPE_ARRAY:
+		for x in v:
+			if typeof(x) == TYPE_STRING and x != "":
+				out.append(x)
+	return out
+
+
+## A pick as kept ({"agent", "model", "own"}) for an entry.
+static func pick_of(item: Dictionary) -> Dictionary:
+	return {"agent": item.agent, "model": item.model, "own": item.own}
+
+
+## A pick kept in the project's settings read back ({} when there is none or it isn't one).
+static func run_pick_of(value) -> Dictionary:
+	if typeof(value) != TYPE_DICTIONARY or _text(value.get("agent")) == "" or _text(value.get("model")) == "":
+		return {}
+	return {"agent": value.agent, "model": value.model, "own": value.get("own") == true}
+
+
+## The entry a pick is (-1: none). Autopilot's own kept is the own entry whatever its id now (as the agent service reads
+## it); the own entry and one of Aura's may share an id: the own flag tells them apart.
+static func find_run_model(choices: Dictionary, pick: Dictionary) -> int:
+	if pick.is_empty():
+		return -1
+	for i in choices.items.size():
+		var item: Dictionary = choices.items[i]
+		var same: bool = (item.own and pick.own) or (item.model == pick.model and item.own == pick.own)
+		if item.playable and pick.agent in item.agents and same:
+			return i
+	return -1
+
+
+## The entry the box shows ({"index" (-1: none, no dropdown), "missing"}): a pick made in this run box (picked_here) or
+## this project's pick, unless serve's --model set where the box starts (command_line); else the agent service's choice;
+## else the first that can be picked. "missing": this project's pick isn't offered now (Run says so).
+static func start_run_model(choices: Dictionary, project: Dictionary, picked_here: bool) -> Dictionary:
+	var missing := false
+	if not project.is_empty() and (picked_here or not choices.command_line):
+		var found := find_run_model(choices, project)
+		if found != -1:
+			return {"index": found, "missing": false}
+		missing = true
+	var at := find_run_model(choices, choices.chosen)
+	if at == -1:
+		for i in choices.items.size():
+			if choices.items[i].playable:
+				at = i
+				break
+	return {"index": at, "missing": missing}
+
+
+## The start frame's run with the entry shown: its agent and model (Aura's key), and own with Aura's list or for the own
+## entry (the agent service then asks Aura for no model).
+static func add_run_pick(run: Dictionary, choices: Dictionary, item: Dictionary) -> void:
+	run.agent = item.agent
+	run.model = item.model
+	if choices.aura_list or item.own:
+		run.own = item.own
+
+
 ## A status line as shown: {"text", "stage" (-1: none), "attempt" (0: none), "now" (bool)}.
 static func translate(line: String) -> Dictionary:
 	var out := {"text": line, "stage": -1, "attempt": 0, "now": false}
@@ -661,6 +781,22 @@ class Run:
 			return
 		add_feed(tr.text, "status")
 
+	## Where an engine finding's signature stands among its detector's in this run (first seen first, from 0; -1: not
+	## the engine's): the feed tells a detector's first GROUP_AT, then once that there are more, then nothing.
+	func detector_index(f: Dictionary) -> int:
+		if not is_engine(f):
+			return -1
+		var d := str(f.get("detector", ""))
+		var sig := str(f.get("signature", f.get("summary", "")))
+		var i := 0
+		for g in findings:
+			if not is_engine(g) or str(g.get("detector", "")) != d:
+				continue
+			if str(g.get("signature", g.get("summary", ""))) == sig:
+				return i
+			i += 1
+		return i
+
 	func on_finding(f: Dictionary) -> bool:
 		var sig := str(f.get("signature", f.get("summary", "")))
 		for i in findings.size():
@@ -761,10 +897,76 @@ static func report_markdown(r) -> String:
 		lines += ["", "## Findings", ""]
 		for a in ag:
 			lines.append("- [agent] " + a)
-		for f in r.engine_findings():
+		for g in finding_groups(r.engine_findings()):
+			if g.has("detector"):
+				# (a detector with many kinds: one line naming every kind)
+				lines.append("- [engine · %s · %s] %d kinds: %s — e.g. %s" % [group_severity(g.findings), g.detector,
+					g.findings.size(), group_kinds(r, g.findings, " (×%d)", ", ", " (not a bug)"), scrub(str(g.findings[0].get("summary", "")))])
+				continue
+			var f: Dictionary = g.finding
 			var loc := where_text(f.get("where"))
 			var count := int(f.get("count", 1))
 			lines.append("- [engine · %s · %s] %s%s%s%s" % [str(f.get("severity", "")), str(f.get("detector", "")),
 				scrub(str(f.get("summary", ""))), (" (×%d)" % count) if count > 1 else "", (" at %s cm" % loc) if loc != "" else "",
 				" (not a bug)" if r.not_a_bug.has(str(f.get("signature", ""))) else ""])
 	return "\n".join(lines) + "\n"
+
+
+## A detector with more kinds than this among a run's engine findings is grouped: one report line, one card, few feed
+## lines (the same in every engine).
+const GROUP_AT := 3
+
+
+## What a finding is of: its signature without its detector's "<detector>:" (out_of_world:Cone: Cone), else the summary.
+static func finding_kind(f: Dictionary) -> String:
+	var sig := str(f.get("signature", ""))
+	var prefix := str(f.get("detector", "")) + ":"
+	if prefix != ":" and sig.begins_with(prefix):
+		sig = sig.substr(prefix.length())
+	return sig if sig != "" else str(f.get("summary", ""))
+
+
+## The engine findings in order, a detector with more than GROUP_AT signatures as one group where its first one was:
+## [{"finding": f} | {"detector": d, "findings": [f, ...]}].
+static func finding_groups(engine: Array) -> Array:
+	var by := {}
+	for f in engine:
+		var d := str(f.get("detector", ""))
+		if not by.has(d):
+			by[d] = []
+		by[d].append(f)
+	var out := []
+	var placed := {}
+	for f in engine:
+		var d := str(f.get("detector", ""))
+		if by[d].size() <= GROUP_AT:
+			out.append({"finding": f})
+		elif not placed.has(d):
+			placed[d] = true
+			out.append({"detector": d, "findings": by[d]})
+	return out
+
+
+## The highest severity of some findings: error, warning, suspicion, info (another ranks as warning).
+static func group_severity(findings: Array) -> String:
+	var rank := {"info": 0, "suspicion": 1, "warning": 2, "error": 3}
+	var best := ""
+	var best_rank := -1
+	for f in findings:
+		var s := str(f.get("severity", "")).strip_edges()
+		var n: int = rank.get(s, 2)
+		if n > best_rank:
+			best_rank = n
+			best = s
+	return best
+
+
+## Every kind of a group, in order of first seen: count_fmt after a kind seen more than once, dismissed after one marked
+## not a bug.
+static func group_kinds(r, findings: Array, count_fmt: String, sep: String, dismissed: String) -> String:
+	var parts := []
+	for f in findings:
+		var count := int(f.get("count", 1))
+		parts.append(scrub(finding_kind(f)) + ((count_fmt % count) if count > 1 else "")
+			+ (dismissed if r.not_a_bug.has(str(f.get("signature", ""))) else ""))
+	return sep.join(parts)

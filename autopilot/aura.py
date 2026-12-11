@@ -136,13 +136,13 @@ def client_urls(project_path=None):
     return list(dict.fromkeys(f"http://127.0.0.1:{p}" for p in ports if p.isdigit()))
 
 
-def client_session(project_path=None, http=requests):
+def client_session(project_path=None, http=requests, timeout=CLIENT_TIMEOUT):
     """Ask the Aura client on this machine for its session: (the client's URL, its access token). The URL is None
-    when no client answered; the token is None when it answered signed out. Its refresh token stays with it (it
-    rotates: one use each)."""
+    when no client answered (in `timeout` seconds a port); the token is None when it answered signed out. Its refresh
+    token stays with it (it rotates: one use each)."""
     for base in client_urls(project_path):
         try:
-            r = http.get(f"{base}/api/validateSessionToken", timeout=CLIENT_TIMEOUT)
+            r = http.get(f"{base}/api/validateSessionToken", timeout=timeout)
         except requests.RequestException:
             continue
         if r.status_code == 401:
@@ -210,6 +210,15 @@ def trace_of(trace):
         return None
     kept = {k: trace[k].strip()[:200] for k in TRACE_FIELDS if isinstance(trace.get(k), str) and trace[k].strip()}
     return kept or None
+
+
+def client_of(client):
+    """The MCP client whose own agent works on a run (codex, claude-code), as Aura takes it: a plain name of at most 40
+    characters, lowercase; None when there is none (an agent of Autopilot's plays the run)."""
+    if not isinstance(client, str):
+        return None
+    client = client.strip().lower()
+    return client if client and len(client) <= 40 and all(c.isalnum() or c in "._-" for c in client) else None
 
 
 def model_of(model):
@@ -301,8 +310,11 @@ class Run:
     use Aura's relay; on leaving, the run is finished (and billed) and the model settings are put back."""
 
     def __init__(self, token, kind, mode=PLAYTEST, project=None, http=None, say=None, project_key=None, trace=None,
-                 model=None, disable_premium_models=False, thinking_level=None):
+                 model=None, disable_premium_models=False, thinking_level=None, client=None):
         self.token = token
+        # The MCP client whose own agent works on the run, through `autopilot mcp` (agents/external.py): Aura is told,
+        # so it records the run as that agent's and not as played by a model of Autopilot's; None for any other run
+        self.client = client_of(client)
         self.project_key = project_key or project  # (which project's memory: the Unreal ProjectID when there is one)
         # Where in Aura the run was asked for (the start frame's run "trace": the chat thread, tool call and tool), so
         # Aura files the run's model calls under that chat in its analytics; None for a run the Autopilot tab started
@@ -315,6 +327,7 @@ class Run:
         # The thinking level picked in Aura's chat for that model (the start frame's run "thinking_level")
         self.thinking_level = thinking_level_of(thinking_level) if self.model is not None else None
         self.agent = None  # the agent and model Aura answered with for it (agent_of), once started
+        self.named = None  # what Aura's answer named, before playable (None: it named none it can play here)
         self.vision = None  # the model Aura named to describe its frames (vision_of), once started; None: Opus 5.5
         self._rooted = set()  # the providers whose <PROVIDER>_BASE_URL the run pointed at the relay (_relay_env)
         self.kind = kind if kind in KINDS else "goal"
@@ -339,7 +352,8 @@ class Run:
                 **({"project_key": self.project_key} if self.project_key else {}),
                 **({"trace": self.trace} if self.trace else {}), **({"model": self.model} if self.model else {}),
                 **({"disable_premium_models": True} if self.disable_premium_models else {}),
-                **({"thinking_level": self.thinking_level} if self.thinking_level else {})}
+                **({"thinking_level": self.thinking_level} if self.thinking_level else {}),
+                **({"client": self.client} if self.client else {})}
         try:
             r = self.http.post(f"{api_url()}/api/autopilot/runs", json=body, timeout=START_TIMEOUT,
                                headers={"Authorization": f"Bearer {self.token}"})
@@ -358,7 +372,8 @@ class Run:
 
             self.memory = MemorySync(answer["memory"], self.run_token, say=self.say)
         try:
-            self.agent = playable(agent_of(answer.get("agent"), self.relay), self.say)
+            self.named = agent_of(answer.get("agent"), self.relay)
+            self.agent = playable(self.named, self.say)
         except Refused:
             self.finish()  # (nothing was played: Aura has nothing to bill)
             raise

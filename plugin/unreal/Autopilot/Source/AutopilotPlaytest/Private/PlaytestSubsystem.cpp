@@ -389,8 +389,18 @@ void UPlaytestSubsystem::Disconnect()
 	Status(TEXT("Disconnected"));
 }
 
+void UPlaytestSubsystem::ForgetInstructionAnswers()
+{
+	InstructionsAwaited.Reset();
+	if (bInstructionsDraft)
+	{
+		bInstructionsDirty = true;
+	}
+}
+
 void UPlaytestSubsystem::ForgetMemoryState()
 {
+	ForgetInstructionAnswers();  // (every way a connection ends comes here: its answers won't come)
 	bMemoryKnown = false;
 	MemoryRuns = 0;
 	bMemoryNotes = false;
@@ -483,6 +493,7 @@ void UPlaytestSubsystem::OpenSocket()
 			This->bConnected = true;
 			This->bWelcomedHere = false;
 			This->bBrainAccount = false;
+			This->bBrainDetectors = false;
 			This->LastRequestAt = -1.0;
 			++This->ConnectionSerial;
 			This->Backoff = 1.0;
@@ -564,6 +575,19 @@ void UPlaytestSubsystem::SendHello()
 	Features.Add(MakeShared<FJsonValueString>(TEXT("timed_hold")));  // key hold with "seconds", let go in-game
 	Features.Add(MakeShared<FJsonValueString>(TEXT("levels")));  // `levels`, and `session` playing the `map` asked for
 	Features.Add(MakeShared<FJsonValueString>(TEXT("pointer")));  // `pointer`: the mouse to a place, clicks land there
+	Features.Add(MakeShared<FJsonValueString>(TEXT("trace")));  // `trace`: a line or a ball by the world's collision
+	// A request's "player" n is for player n of the editor's multiplayer Play In Editor (its own world: its keys, view,
+	// screen, UI, watch and context); how many there are is the editor's Play settings' (context's `players`)
+	Features.Add(MakeShared<FJsonValueString>(TEXT("players")));
+	// `counterpart` (an actor's copy in another world) and `read_worlds` (every copy's fields in one engine frame):
+	// comparing host and client
+	Features.Add(MakeShared<FJsonValueString>(TEXT("worlds")));
+	// `session` start with "instances" N plays N games side by side (standalone Play In Editor instances, a window
+	// each): a request's "player" n is game n's, and that game alone is restarted, paused and recorded
+	if (GIsEditor)
+	{
+		Features.Add(MakeShared<FJsonValueString>(TEXT("instances")));
+	}
 	if (FPlaytestMedia::CanCapture())
 	{
 		Features.Add(MakeShared<FJsonValueString>(TEXT("media")));  // `record` and `capture` (a game that renders)
@@ -573,7 +597,7 @@ void UPlaytestSubsystem::SendHello()
 	// Settings page holds from the next connection
 	Hello->SetBoolField(TEXT("share"), PlaytestPreferences::ShareData());
 	// Whether runs have the research agent, once the user chose (the Settings page's switch; -PlaytestResearch): until
-	// then the agent service decides (off in the Aura app's, Use with Aura; on in the user's own, signed in to Aura or not)
+	// then the agent service decides (on, the Aura app's and the user's own alike)
 	const TOptional<bool> Research = PlaytestPreferences::ResearchAgent();
 	if (Research.IsSet())
 	{
@@ -614,6 +638,11 @@ void UPlaytestSubsystem::SendHello()
 
 void UPlaytestSubsystem::Send(const TSharedRef<FJsonObject>& Message)
 {
+	if (TestSent)
+	{
+		TestSent(PlaytestJson::Write(Message));
+		return;
+	}
 	if (Socket.IsValid() && bConnected)
 	{
 		Socket->Send(PlaytestJson::Write(Message));
@@ -666,7 +695,7 @@ bool UPlaytestSubsystem::GetExportProgress(int32& OutDone, int32& OutTotal) cons
 	return PlaytestCodex::ExportProgress(OutDone, OutTotal);
 }
 
-void UPlaytestSubsystem::SteerRun(const FString& Text)
+void UPlaytestSubsystem::SteerRun(const FString& Text, bool bRedirect)
 {
 	const FString Said = Text.TrimStartAndEnd();
 	if (!CanSteer() || Said.IsEmpty())
@@ -676,6 +705,10 @@ void UPlaytestSubsystem::SteerRun(const FString& Text)
 	TSharedRef<FJsonObject> Message = MakeShared<FJsonObject>();
 	Message->SetStringField(TEXT("type"), TEXT("steer"));
 	Message->SetStringField(TEXT("text"), Said);
+	if (CanRedirect())  // (an agent service without "steer_mode" gets the frame as before)
+	{
+		Message->SetStringField(TEXT("mode"), bRedirect ? TEXT("redirect") : TEXT("hint"));
+	}
 	Send(Message);
 }
 
@@ -710,15 +743,91 @@ void UPlaytestSubsystem::ClearMemory()
 	Status(TEXT("Resetting memory…"));
 }
 
+void UPlaytestSubsystem::SetDetectorsEnabled(bool bOn)
+{
+	if (!bConnected)
+	{
+		Status(TEXT("Not connected: connect first to turn the bug detectors on or off"));
+		return;
+	}
+	if (!CanSetDetectors())
+	{
+		// (an older agent service ignores the message and goes on running them: the switch stays on)
+		Status(DetectorsFixedOnWhy());
+		return;
+	}
+	TSharedRef<FJsonObject> Message = MakeShared<FJsonObject>();
+	Message->SetStringField(TEXT("type"), TEXT("detectors"));
+	Message->SetBoolField(TEXT("enabled"), bOn);
+	Send(Message);
+	bDetectorsEnabled = bOn;  // (shown at once: the memory_state it answers with confirms it, or puts it back)
+}
+
+void UPlaytestSubsystem::SetInstructions(const FString& Text)
+{
+	if (!bInstructionsDirty)
+	{
+		return;  // (not changed since the last read or answer: nothing to save)
+	}
+	if (!bConnected)
+	{
+		Status(TEXT("Not connected: connect first to save the Instructions for Autopilot"));
+		return;
+	}
+	if (!CanSetInstructions())
+	{
+		Status(InstructionsOlderWhy());
+		return;
+	}
+	bInstructionsDirty = false;
+	if (Text.Equals(Instructions, ESearchCase::CaseSensitive))
+	{
+		bInstructionsDraft = false;
+		InstructionsDraft.Empty();
+		return;
+	}
+	TSharedRef<FJsonObject> Message = MakeShared<FJsonObject>();
+	Message->SetStringField(TEXT("type"), TEXT("instructions"));
+	Message->SetStringField(TEXT("text"), Text);
+	Message->SetStringField(TEXT("base"), InstructionsBase);
+	InstructionsAwaited.Add(TOptional<FString>(Text));
+	Send(Message);
+}
+
+void UPlaytestSubsystem::TypedInstructions(const FString& Text)
+{
+	if (!bInstructionsDraft)
+	{
+		InstructionsBase = Instructions;
+	}
+	InstructionsDraft = Text;
+	bInstructionsDraft = true;
+	bInstructionsDirty = true;
+}
+
+void UPlaytestSubsystem::ReadInstructions()
+{
+	if (CanSetInstructions())
+	{
+		InstructionsAwaited.Add(TOptional<FString>());
+		SendType(TEXT("instructions"));
+	}
+}
+
 UWorld* UPlaytestSubsystem::GetGameWorld() const
 {
+	return GetPlayerWorld(1);
+}
+
+TArray<UWorld*> UPlaytestSubsystem::GetPlayerWorlds() const
+{
+	TArray<UWorld*> Out;
 	if (!GEngine)
 	{
-		return nullptr;
+		return Out;
 	}
 	UWorld* Game = nullptr;
-	UWorld* Pie = nullptr;
-	int32 PieInstance = MAX_int32;
+	TArray<TPair<int32, UWorld*>> Pie;
 	bool bAnyPie = false;
 	for (const FWorldContext& Context : GEngine->GetWorldContexts())
 	{
@@ -729,12 +838,11 @@ UWorld* UPlaytestSubsystem::GetGameWorld() const
 		}
 		if (Context.WorldType == EWorldType::PIE)
 		{
-			// (the first of several clients: the lowest PIE instance; a dedicated server's is never played)
+			// (a dedicated server's is never played: no local player, no viewport)
 			bAnyPie = true;
-			if (!Context.RunAsDedicated && World->GetNetMode() != NM_DedicatedServer && Context.PIEInstance < PieInstance)
+			if (!Context.RunAsDedicated && World->GetNetMode() != NM_DedicatedServer)
 			{
-				Pie = World;
-				PieInstance = Context.PIEInstance;
+				Pie.Emplace(Context.PIEInstance, World);
 			}
 		}
 		else if (Context.WorldType == EWorldType::Game && !Game)
@@ -742,15 +850,38 @@ UWorld* UPlaytestSubsystem::GetGameWorld() const
 			Game = World;
 		}
 	}
-	return bAnyPie ? Pie : Game;
+	if (!bAnyPie)
+	{
+		if (Game)
+		{
+			Out.Add(Game);
+		}
+		return Out;
+	}
+	Pie.StableSort([](const TPair<int32, UWorld*>& A, const TPair<int32, UWorld*>& B) { return A.Key < B.Key; });
+	for (const TPair<int32, UWorld*>& Entry : Pie)
+	{
+		Out.Add(Entry.Value);
+	}
+	return Out;
+}
+
+UWorld* UPlaytestSubsystem::GetPlayerWorld(int32 Player) const
+{
+	const TArray<UWorld*> Worlds = GetPlayerWorlds();
+	return Worlds.IsValidIndex(Player - 1) ? Worlds[Player - 1] : nullptr;
 }
 
 UWorld* UPlaytestSubsystem::GetServerWorld() const
 {
-	UWorld* Played = GetGameWorld();
+	return GetServerWorld(GetGameWorld());
+}
+
+UWorld* UPlaytestSubsystem::GetServerWorld(const UWorld* Played) const
+{
 	if (!Played || Played->GetNetMode() != NM_Client || !GEngine)
 	{
-		return Played;
+		return const_cast<UWorld*>(Played);
 	}
 	for (const FWorldContext& Context : GEngine->GetWorldContexts())
 	{
@@ -786,6 +917,29 @@ double UPlaytestSubsystem::GameTime() const
 	return World ? World->GetTimeSeconds() : -1.0;
 }
 
+double UPlaytestSubsystem::GameTime(int32 Player) const
+{
+	UWorld* World = GetPlayerWorld(Player);
+	return World ? World->GetTimeSeconds() : -1.0;
+}
+
+bool UPlaytestSubsystem::PlaysInstances() const
+{
+	const TArray<UWorld*> Worlds = GetPlayerWorlds();
+	if (Worlds.Num() < 2)
+	{
+		return false;
+	}
+	for (const UWorld* World : Worlds)
+	{
+		if (!World || World->GetNetMode() != NM_Standalone)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 void UPlaytestSubsystem::QueueEvent(const TSharedRef<FJsonObject>& Event)
 {
 	OutgoingEvents.Add(MakeShared<FJsonValueObject>(Event));
@@ -798,7 +952,9 @@ void UPlaytestSubsystem::Respond(int64 Id, const TSharedPtr<FJsonValue>& Result)
 	Message->SetNumberField(TEXT("id"), (double)Id);
 	Message->SetBoolField(TEXT("ok"), true);
 	Message->SetField(TEXT("result"), Result.IsValid() ? Result : MakeShared<FJsonValueObject>(MakeShared<FJsonObject>()));
-	Message->SetField(TEXT("t"), GameTimeJson(GameTime()));
+	int32 Player = 1;
+	RequestPlayers.RemoveAndCopyValue(Id, Player);  // (the request's player's clock: each game side by side has its own)
+	Message->SetField(TEXT("t"), GameTimeJson(Player == 1 ? GameTime() : GameTime(Player)));
 	Send(Message);
 }
 
@@ -810,7 +966,9 @@ void UPlaytestSubsystem::RespondError(int64 Id, const FString& Error, int32 Stat
 	Message->SetBoolField(TEXT("ok"), false);
 	Message->SetNumberField(TEXT("status"), StatusCode);
 	Message->SetStringField(TEXT("error"), Error);
-	Message->SetField(TEXT("t"), GameTimeJson(GameTime()));
+	int32 Player = 1;
+	RequestPlayers.RemoveAndCopyValue(Id, Player);
+	Message->SetField(TEXT("t"), GameTimeJson(Player == 1 ? GameTime() : GameTime(Player)));
 	Send(Message);
 }
 
@@ -853,7 +1011,10 @@ void UPlaytestSubsystem::HandleMessage(const FString& Text)
 		bWelcomed = true;
 		bWelcomedHere = true;
 		bBrainSteers = false;
+		bBrainSteerModes = false;
 		bBrainAccount = false;
+		bBrainDetectors = false;
+		bBrainInstructions = false;
 		const TArray<TSharedPtr<FJsonValue>>* BrainFeatures = nullptr;
 		if (Message->TryGetArrayField(TEXT("features"), BrainFeatures) && BrainFeatures)
 		{
@@ -861,7 +1022,10 @@ void UPlaytestSubsystem::HandleMessage(const FString& Text)
 			{
 				const FString Name = Feature.IsValid() && Feature->Type == EJson::String ? Feature->AsString() : FString();
 				bBrainSteers |= Name == TEXT("steer");
+				bBrainSteerModes |= Name == TEXT("steer_mode");
 				bBrainAccount |= Name == TEXT("account");
+				bBrainDetectors |= Name == TEXT("detectors");
+				bBrainInstructions |= Name == TEXT("instructions");
 			}
 		}
 		Problem.Empty();
@@ -871,6 +1035,8 @@ void UPlaytestSubsystem::HandleMessage(const FString& Text)
 		{
 			SendType(TEXT("account"));  // (asked again at every connection: what the tab knows may be stale)
 		}
+		ForgetInstructionAnswers();
+		ReadInstructions();  // (the project's Instructions for Autopilot, for the Settings page's box)
 		Status(TEXT("Connected to the agent service"));
 		OnConnectionChanged.Broadcast(true, BrainRole);
 		if (BrainRole == TEXT("cli"))
@@ -915,6 +1081,55 @@ void UPlaytestSubsystem::HandleMessage(const FString& Text)
 		Message->TryGetBoolField(TEXT("notes"), bMemoryNotes);
 		Message->TryGetBoolField(TEXT("lib"), bMemoryLib);
 		bMemoryKnown = true;
+		// And whether the game's detectors run for it: the Bug detectors switch (an older agent service doesn't say: on)
+		bDetectorsEnabled = true;
+		Message->TryGetBoolField(TEXT("detectors"), bDetectorsEnabled);
+	}
+	else if (Type == TEXT("instructions"))
+	{
+		// The project's Instructions for Autopilot as the agent service has them now (read, or saved)
+		Instructions.Empty();
+		InstructionsPath.Empty();
+		InstructionsMessage.Empty();
+		Message->TryGetStringField(TEXT("text"), Instructions);
+		Message->TryGetStringField(TEXT("path"), InstructionsPath);
+		double Limit = 8000;
+		Message->TryGetNumberField(TEXT("limit"), Limit);
+		InstructionsLimit = FMath::Max(1, (int32)Limit);
+		bool bSaved = false;
+		Message->TryGetBoolField(TEXT("ok"), bSaved);
+		if (!bSaved)
+		{
+			Message->TryGetStringField(TEXT("message"), InstructionsMessage);
+			Status(FString::Printf(TEXT("Instructions for Autopilot not saved: %s"), *InstructionsMessage));
+		}
+		bInstructionsKnown = true;
+		TOptional<FString> SentText;
+		if (InstructionsAwaited.Num() > 0)
+		{
+			SentText = InstructionsAwaited[0];
+			InstructionsAwaited.RemoveAt(0);
+		}
+		if (SentText.IsSet())
+		{
+			// (the answer to a save: taken, the draft goes, unless it was typed on while the answer was out: then it
+			// stays, unsaved, and goes next over the words just saved; refused, it stays in the box with the reason)
+			if (!bSaved)
+			{
+				InstructionsBase = Instructions;
+			}
+			else if (bInstructionsDraft && !InstructionsDraft.Equals(SentText.GetValue(), ESearchCase::CaseSensitive))
+			{
+				InstructionsBase = Instructions;
+				bInstructionsDirty = true;
+			}
+			else
+			{
+				bInstructionsDraft = false;
+				InstructionsDraft.Empty();
+			}
+		}
+		++InstructionsRevision;
 	}
 	else if (Type == TEXT("usage"))
 	{
@@ -975,7 +1190,7 @@ void UPlaytestSubsystem::HandleMessage(const FString& Text)
 			}
 			else
 			{
-				SendType(TEXT("aura_sign_in"));
+				SendSignIn();
 			}
 		}
 	}
@@ -1040,21 +1255,35 @@ void UPlaytestSubsystem::RequestAccount()
 	}
 }
 
-bool UPlaytestSubsystem::SignInWithAura(bool bSignOutFirst)
+void UPlaytestSubsystem::SendSignIn()
+{
+	TSharedRef<FJsonObject> Message = MakeShared<FJsonObject>();
+	Message->SetStringField(TEXT("type"), TEXT("aura_sign_in"));
+	if (bSignInAnotherAccount)
+	{
+		Message->SetBoolField(TEXT("another_account"), true);  // (an older agent service ignores it)
+	}
+	Send(Message);
+}
+
+bool UPlaytestSubsystem::SignInWithAura(bool bAnotherAccount)
 {
 	if (!HasAccountFeature())
 	{
 		return false;
 	}
-	if (bSignOutFirst)
+	if (bAnotherAccount)
 	{
+		// (the sign-in kept ends at once, whatever the browser does next; an older agent service, which ignores
+		// another_account, still signs in again after it)
 		SendType(TEXT("aura_sign_out"));
 	}
 	SignIn = FPlaytestSignIn();
 	SignIn.State = TEXT("asked");
 	SignInSerial = ConnectionSerial;
+	bSignInAnotherAccount = bAnotherAccount;
 	++AccountRevision;
-	SendType(TEXT("aura_sign_in"));
+	SendSignIn();
 	return true;
 }
 
@@ -1079,6 +1308,7 @@ void UPlaytestSubsystem::SignOutOfAura()
 void UPlaytestSubsystem::ClearSignIn()
 {
 	SignIn = FPlaytestSignIn();
+	bSignInAnotherAccount = false;
 	++AccountRevision;
 }
 
@@ -1229,6 +1459,11 @@ void UPlaytestSubsystem::TrimMemories()
 
 void UPlaytestSubsystem::HandleRequest(int64 Id, const FString& Op, const TSharedPtr<FJsonObject>& Args)
 {
+	double Player = 1.0;
+	if (Args.IsValid() && Args->TryGetNumberField(TEXT("player"), Player) && FMath::FloorToInt32(Player) > 1)
+	{
+		RequestPlayers.Add(Id, FMath::FloorToInt32(Player));  // (answered with that player's game time: Respond)
+	}
 	PlaytestOps::Handle(*this, Id, Op, Args);
 }
 
@@ -1416,7 +1651,10 @@ bool UPlaytestSubsystem::Tick(float DeltaTime)
 	}
 
 	CheckSessionChange();
-	PlaytestScreen::TickUnpainted(GetGameWorld(), DeltaTime);
+	for (UWorld* Played : GetPlayerWorlds())
+	{
+		PlaytestScreen::TickUnpainted(Played, DeltaTime);  // (every player's HUD: any of them can be read)
+	}
 
 	for (int32 i = PendingOps.Num() - 1; i >= 0; --i)
 	{

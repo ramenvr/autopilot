@@ -32,6 +32,49 @@ struct AUTOPILOTPLAYTEST_API FPlaytestRunBill
 	bool Shows() const { return bKnown && bBilled; }
 };
 
+/** A pair picked in the run box: an agent and a model, and whether it is Autopilot's own model (through Aura). */
+struct AUTOPILOTPLAYTEST_API FPlaytestRunPick
+{
+	FString Agent;
+	FString Model;
+	bool bOwn = false;
+
+	bool IsSet() const { return !Agent.IsEmpty() && !Model.IsEmpty(); }
+};
+
+/** One entry of the run box's Model dropdown. */
+struct AUTOPILOTPLAYTEST_API FPlaytestRunModel
+{
+	/** The agent sent with the run: the first of Agents. */
+	FString Agent;
+	/** The agents that play it here (more than one only for Aura's Auto: Aura's answer for the run decides). */
+	TArray<FString> Agents;
+	FString Model;
+	/** As the dropdown shows it ("Autopilot's own (Claude Opus 5.5)", "Claude Opus 5.5 · OpenCode"). */
+	FString Label;
+	/** Autopilot's own model through Aura: a run with it asks Aura for no model. */
+	bool bOwn = false;
+	/** False for one of Aura's models that can't be picked here (shown greyed, with Reason). */
+	bool bPlayable = true;
+	FString Reason;
+};
+
+/**
+ * The account frame's "run_choices" (docs: autopilot/run_choice.py): what the run box's Model dropdown offers, and the
+ * pair it starts on. Not sent by an older agent service, nor to Aura's own plugin: bOffered false, and no dropdown.
+ */
+struct AUTOPILOTPLAYTEST_API FPlaytestRunChoices
+{
+	bool bOffered = false;
+	/** Signed in to Aura, Aura's chat models are listed ("models"): Autopilot's own first, then Aura's, in its order. */
+	bool bAuraList = false;
+	/** serve's --model set Chosen ("command_line"): it wins over a pick this project remembers. */
+	bool bCommandLine = false;
+	TArray<FPlaytestRunModel> Items;
+	/** The pair the agent service starts the run box on (unset: none). */
+	FPlaytestRunPick Chosen;
+};
+
 struct AUTOPILOTPLAYTEST_API FPlaytestAccount
 {
 	/** An account frame came (on this connection or an earlier one). */
@@ -64,6 +107,8 @@ struct AUTOPILOTPLAYTEST_API FPlaytestAccount
 	FString OutOfCredits;
 	/** Where Aura says to add credits ("" when it names nowhere): the notices' Add credits. */
 	FString AddCreditsUrl;
+	/** The run box's Model dropdown: what it offers and starts on. */
+	FPlaytestRunChoices RunChoices;
 };
 
 /** The last `aura_sign_in` frame: the sign-in on Aura's website that the plugin asked the agent service for. */
@@ -110,6 +155,32 @@ namespace PlaytestAccount
 
 	/** Reads an `account` frame into Out. False when Message isn't one. */
 	AUTOPILOTPLAYTEST_API bool ParseAccount(const TSharedPtr<FJsonObject>& Message, FPlaytestAccount& Out);
+
+	/** The most entries the run box's Model dropdown keeps from a frame. */
+	constexpr int32 MaxRunModels = 250;
+
+	/**
+	 * Reads the account frame's "run_choices" into Out. With Aura's list ("models"), its entries in its order; else each
+	 * agent's models (labelled "<model> · <agent>" when more than one agent is offered). False when Json isn't one.
+	 */
+	AUTOPILOTPLAYTEST_API bool ParseRunChoices(const TSharedPtr<FJsonObject>& Json, FPlaytestRunChoices& Out);
+
+	/** The pickable entry that is Pick (its model, one of its agents, and with Aura's list its own flag), else INDEX_NONE. */
+	AUTOPILOTPLAYTEST_API int32 FindRunModel(const FPlaytestRunChoices& Choices, const FPlaytestRunPick& Pick);
+
+	/**
+	 * The entry the run box shows, in the order runs play: Project (this project's pick for this way runs go) when
+	 * bPickedHere (picked in this run box since the tab opened) or serve's --model didn't set Chosen; else
+	 * Chosen (--model, else the pair the agent service remembers for the machine, else its default); else the first
+	 * pickable. INDEX_NONE when none can be picked. bOutProjectMissing: Project counted and isn't offered now.
+	 */
+	AUTOPILOTPLAYTEST_API int32 StartRunModel(const FPlaytestRunChoices& Choices, const FPlaytestRunPick& Project, bool bPickedHere, bool& bOutProjectMissing);
+
+	/** The pair Item is, as kept for this project. */
+	AUTOPILOTPLAYTEST_API FPlaytestRunPick PickOf(const FPlaytestRunModel& Item);
+
+	/** Adds Item to a run's start frame: "agent", "model", and "own" with Aura's list or for Autopilot's own model. */
+	AUTOPILOTPLAYTEST_API void AddRunPick(const TSharedRef<FJsonObject>& Frame, const FPlaytestRunChoices& Choices, const FPlaytestRunModel& Item);
 
 	/** The Coding Agents the first-run setup offers, in its dropdown's order: "claude", "codex", "opencode" (the default). */
 	AUTOPILOTPLAYTEST_API const TArray<FString>& CodingAgents();

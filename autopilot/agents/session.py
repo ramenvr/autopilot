@@ -20,12 +20,12 @@ import time
 import traceback
 
 from .. import codex as codexmod
-from .. import engines, media, runtime, vision
+from .. import engines, media, memory, runtime, vision
 from .. import levels as levelsmod
 from ..kit import control
 from ..telemetry import episode_spans
-from ..words import plain_words
-from . import feed
+from ..words import plain_words, report_words
+from . import feed, whole
 
 # Settings shared by every agent (environment variables override them)
 # The agent's language model when AUTOPILOT_MODEL names none: its provider's (model() reads them before each run: the
@@ -62,10 +62,14 @@ RESULTS = "Looking at the results"  # an episode ended: the implementer works on
 # the harness (run N)" and "report" the accepted report. The one place that maps them: stage_of()
 STAGES = {READING: "analyze", PROBING: "probe", WRITING: "build", RESULTS: "results"}
 PLAYING = "Trying the harness"  # (how the progress line of an episode starts)
-PROBE_RESULT = 30000  # the most characters an activity event's detail carries (a probe's output, a file's head)
-# The most characters of news (Session.news) one tool result carries: what a tool result holds in the agent's context.
-# Past it the news is written whole to a file of the run, and the result says where
-NEWS_INLINE = PROBE_RESULT
+# The most characters an activity event's detail carries (a probe's output, an episode's summary): what the plugins'
+# tabs show of one (Unity's and Roblox's text boxes stop at 16,000). A longer one is written whole to a file of the run
+# (whole.FOLDER), and the detail says where and gives the lines that fit
+DETAIL_CHARS = 16000
+# The most characters of one part of the news (Session.news) a tool result carries: what a tool's answer may. Past it
+# that part is written whole to a file of the run, and the result says where (Session.result keeps the whole result
+# within whole.RESULT_CHARS)
+NEWS_INLINE = whole.ANSWER_CHARS
 # The kinds of activity event whose call the agent makes and whose result the tool's body sends later, with `ends`
 # naming the call's id (Session.activity)
 CALL_KINDS = ("probe", "episode", "look")
@@ -94,6 +98,9 @@ Your working directory is this game's folder:
   notes.md     what earlier requests on this game learned (verified facts, controls, pitfalls), if any
   lib.py       harness code earlier requests found reusable for this game (importable as `import lib`), if any
   runs/        earlier runs: their harness.py, trace summaries and reports (reuse what worked)
+  detectors.json  the game's detector findings the user muted, if any ({"mute": [a signature as the trace has it,
+               out_of_world:BP_Tree, or a detector's name]}): suggest one the game is meant to have in the report; edit
+               it only when asked
   {run}/  this request's folder: write harness.py here
 
 How to work:
@@ -157,11 +164,21 @@ How to work:
    run on. Before the first run_harness, `check_harness()` in a probe: it loads the harness, runs setup, the first
    observation (facts, status, the plan's step, the options) and each option's executor once without Jev, and says
    what failed. Then `run_harness`, and read the summary: which options worked, which failed and why, errors, how
-   the situation went, where the plan got. Fix and run again. Small, checked steps beat a big untested harness. When
+   the situation went, where the plan got, and "What the picture showed": while the episode played a model watched
+   the recording (every few seconds, and right after each death, failed option and stall) and the summary gives
+   each death's cause as the picture showed it (a beam, a fall, a press, an enemy) with a sentence on the moment,
+   and when the player looked stuck. Read it with the numbers: a cause that shows twice is what the next harness
+   handles (a wait for the hazard's clear moment, a jump the game times with `jump_at`/`moveset`, another way round),
+   before the episode plays again, never a retry of the same move. Give the watcher your own questions in
+   `watch_questions` (what the numbers can't tell and the picture can) and read `game.watch` in executors (stuck:
+   try another way). Fix and run again. Small, checked steps beat a big untested harness. When
    the game seemed to do something wrong in the episode (an input with no effect, a value that wouldn't change) and
    this run can look at the picture, describe_frames that moment before you probe: one look often shows a cause in
    the scene (something in the way, a menu open, the player not where the numbers put it) that rounds of probes
    would only circle.
+   Time every move by the game's clock (the kit's controllers do; your own loops use `Clock(game)`, never the wall
+   clock), and hand a move that must land on a frame to the game (`moveset`, `jump_at`): what the harness learns
+   here then plays the same on a slow machine.
 4. Steer yourself instead of starting over. An episode that ends STALLED (or that you see is going nowhere) leaves
    the game paused where play is. Don't rebuild the harness or restart the level: find out what blocked it
    (describe_frames the last seconds; a probe of where the player is and what is around it), revise the plan's
@@ -173,6 +190,8 @@ How to work:
    change to the play in the report.
 5. When the request is settled (the goal reached; a claim shown true or false; the exploration done) or more tries
    won't help, call `report` right away: an episode that settles it is enough (don't polish the harness after it).
+   Name that episode in the report's `episode` (the one in which the goal was reached, the claim shown, the bug
+   seen): its recording is the one the developer watches with the report, not the last episode's.
    You aren't told the run's time, because it isn't yours to manage: when it is up, the run closes play and probes and
    asks you for the report, and an episode still playing ends there. So time is never a reason to stop or to hurry, and
    never the reason a report gives. Go on until one of those two holds, and a report that stops before the request is
@@ -221,16 +240,17 @@ Rules:
   wrote. Such a request is CONFIRMED or DENIED only on a description (report it with visual: true). A description in
   which the thing isn't seen (off screen, covered, too small, too dark) is not a contradiction: get it in view
   (look_at it, come closer) and play it again. Film a fast motion closely (run_harness frames_fps, up to 20) and
-  narrow start and end to it.
+  narrow start and end to it (seconds from the episode's start, as its summary's t= gives them).
 - Keep the first run_harness short (20-60 s) unless check_harness showed every option working; then make an episode
   long enough for the plan to reach the goal: a stalled or failed one ends by itself. A one-step request's first
   episode is as long as its step takes to show.
 - Errors in the game's log: each run_harness summary lists the errors the game logged during its episode, or says
   none were. That is the log to report from (it can't be read once play has stopped). A summary that says nothing
   about the game's error log means this game's log isn't captured: say so in the report.
-- The user watches and may steer while you work: a tool result then says what they typed. It changes the request
-  from then on; the game goes on from where it is (the level is never restarted after that, so harness code must
-  work from the state play is in).
+- The user watches and may write to you while you work: a tool result then says what they typed. A hint leaves the
+  episode playing (use it where it bears on the request); a redirect ended the episode there and changes the request
+  from then on. After either the user likely wants play to go on from where it is: prefer run_harness restart=False
+  (harness code must work from the state play is in) unless what they said asks for a restart or nothing else works.
 - The game keeps running during run_harness and probe: enemies attack, timers run. `restart_level` starts over.
 
 {kit}
@@ -283,10 +303,22 @@ The game: {project}. This run's folder: {run}/. Write {run}/harness.py, run it, 
 {briefing}"""
 
 # What the request message carries, so the first turns go to this request rather than to reading what every run reads
-BRIEF_FILE = 12000  # characters of notes.md, lib.py or the codex README
-BRIEF_RUNS = 8  # earlier runs listed (the latest)
-BRIEF_HITS = 24  # codex files listed for the request's words
-BRIEF_CHANGES = 30  # codex files listed as changed since the last run
+#  Nothing in it is cut: a part longer than its budget is quoted as far as it fits, in whole lines or items, and the
+#  briefing says where all of it is (the file itself, or a file of the run it was written to whole)
+BRIEF_PART = 12000  # characters of one file it quotes: notes.md, lib.py, the codex README, what the live game shows
+BRIEF_LIST = 6000  # characters of one list: earlier runs, codex changes, where the request's words are, the levels
+# The shorter briefing (short=True) the user's own agent reads (`autopilot connect`, external.py): it reads REQUEST.md
+# with read_file, 20,000 characters a call, so its request message is kept within the start answer (whole.RESULT_CHARS)
+# and comes inline. Autopilot's own agents get the message at once and keep the budgets above
+SHORT_MESSAGE = 23000  # characters of the shorter request message: notes.md and lib.py are quoted as far as the rest
+# leaves room (it then fits the start answer with its own words). When the rest alone is longer (a long request, level
+# list or codex changes), they keep BRIEF_PART and the message is in REQUEST.md, read in parts
+README_PART = 3000  # characters of codex/README.md (its table and settings come first; the rest is read on in the file)
+WORDS_PART = 1500  # characters of where the request's words are (the files with the most first; all of them in a file)
+RUN_LINE = 300  # characters of one earlier run's line, made one line (its report.json has the rest)
+RUNS_PART = 2500  # characters of the earlier runs (the latest that fit; all of them in a file of the run)
+LIVE_LINE = 1200  # characters of one list or table of what the live game shows (its first items; a text is never cut)
+LIVE_PART = 4500  # characters of what the live game shows
 STOP_WORDS = set("""verify that this those these there their they them then than when what where which while with
 without from into onto over under after before about does doesn't should would could must will have has been being
 player player's players game games level levels make makes made keep keeps goes going still stays same each every
@@ -322,13 +354,15 @@ TOOL_SPECS = (
      f"How the game looked in an episode, in words: up to {vision.MAX_FRAMES} of its frames (spread over start-end) "
      "go with your questions to a vision model that sees only the frames and the questions, never the request. For "
      "what only the picture shows: an animation's motion, an effect, a material or light, the UI's layout. episode: "
-     "its number (default: the latest); start, end: game times in it, in seconds (default: all of it; narrow them to "
-     f"the moment); questions: 1-{vision.MAX_QUESTIONS} open questions (what moves and how, what is at a spot, what "
-     "the text says), never yes/no and never what you hope to see; frames: how many (default "
-     f"{vision.DEFAULT_FRAMES}).",
+     "its number (default: the latest); start, end: times in it, in seconds from its start, as its summary's t= "
+     "gives them (default: all of it; narrow them to the moment); questions: "
+     f"1-{vision.MAX_QUESTIONS} open questions (what moves and how, what is at a spot, what the text says), never "
+     f"yes/no and never what you hope to see; frames: how many (default {vision.DEFAULT_FRAMES}); player: whose "
+     "view, in a game of several players (default 1).",
      {"type": "object", "properties": {
          "episode": {"type": "integer"}, "start": {"type": "number"}, "end": {"type": "number"},
-         "questions": {"type": "array", "items": {"type": "string"}}, "frames": {"type": "integer"}},
+         "questions": {"type": "array", "items": {"type": "string"}}, "frames": {"type": "integer"},
+         "player": {"type": "integer"}},
       "required": ["questions"]}),
     ("restart_level",
      "Start the level over (fresh state, the player respawned, all that probes and episodes did to it gone). level: "
@@ -338,17 +372,40 @@ TOOL_SPECS = (
     ("report",
      "The final answer to the request. outcome: for a goal 'achieved' or 'not_achieved'; for a claim 'CONFIRMED', "
      "'DENIED' or 'INCONCLUSIVE'; for an exploration 'explored'. summary: what happened, in a few sentences. "
-     "evidence: the observations from play it rests on (with trace file and game times; a description with its "
-     "episode and times). findings: for an exploration, each suspected bug with its observation. visual: true when "
-     "the outcome rests on how something looks (an animation, an effect, a material or light, the UI). The game's "
-     "developer reads it: call the player \"the agent\" (never Jev).",
+     "evidence: the observations from play it rests on (with trace file and times, as its summary's t= gives them; "
+     "a description with its episode and times). findings: for an exploration, each suspected bug with its "
+     "observation. visual: true when the outcome rests on how something looks (an animation, an effect, a material "
+     "or light, the UI). episode: the number of the episode that shows the result best; its recording is the run's "
+     "recording, the one the developer watches (default: the last one played). The game's developer reads it: call "
+     "the player \"the agent\" (never Jev).",
      {"type": "object", "properties": {
          "outcome": {"type": "string"}, "summary": {"type": "string"},
          "evidence": {"type": "array", "items": {"type": "string"}},
-         "findings": {"type": "array", "items": {"type": "string"}}, "visual": {"type": "boolean"}},
+         "findings": {"type": "array", "items": {"type": "string"}}, "visual": {"type": "boolean"},
+         "episode": {"type": "integer"}},
       "required": ["outcome", "summary", "evidence"]}),
 )
-REPORT_FIELDS = ("outcome", "summary", "evidence", "findings", "visual")
+REPORT_FIELDS = ("outcome", "summary", "evidence", "findings", "visual", "episode")
+
+
+def unknown_args(tool, args, specs=TOOL_SPECS):
+    """Why a call of `tool` is refused for argument names its schema (in specs: (name, description, schema)) doesn't
+    take, else None: a name it doesn't know would go unread, and the agent believe it was passed. Worded as the engine
+    plugins refuse a game function's ("unknown argument(s) X; it takes A, B"); an argument another tool in specs takes
+    is named with that tool (start_run's frames_fps is run_harness's)."""
+    schemas = {name: schema or {} for name, _, schema in specs}
+    if tool not in schemas or not isinstance(args, dict):
+        return None
+    takes = list(schemas[tool].get("properties") or {})
+    unknown = [k for k in args if k not in takes]
+    if not unknown:
+        return None
+    why = f"{tool}: unknown argument(s) {', '.join(unknown)}; it takes {', '.join(takes) or 'no arguments'}."
+    for k in unknown:
+        owners = [name for name, schema in schemas.items() if name != tool and k in (schema.get("properties") or {})]
+        if owners:
+            why += f" {k} is an argument of {' and '.join(owners)}."
+    return why + " Nothing was done: call it again with only the arguments it takes."
 
 
 def model(provider="anthropic"):
@@ -422,34 +479,111 @@ def research_doc():
     return "\n".join(lines).strip()
 
 
-def system_prompt(engine, run_rel, agents=""):
+# The shorter instructions (short=True) the user's own agent reads (`autopilot connect`, external.py): it reads
+# INSTRUCTIONS.md with read_file, 20,000 characters a call, so the contract and the kit's reference sections below are
+# read when needed instead of quoted. Autopilot's own agents get the instructions as their system prompt, whole
+CONTRACT = "The contract's docstrings (autopilot/kit/harness.py):\n```python\n{contract}\n```"
+CONTRACT_SHORT = ("Before you write harness.py, read the contract, autopilot/kit/harness.py with read_file (its "
+                  "docstrings).")
+KIT_MORE = "KIT_MORE.md"  # in the run's folder: the kit's reference sections the shorter instructions list
+# Those sections, by how their heading starts, and what each is for (the list in their place says it)
+KIT_ON_DEMAND = {
+    "Geometry": "Vec, bearing, where() and the like",
+    "Time (": "Clock, game.now, game.lag for your own loops",
+    "Looking while playing": "game.watch, watch_questions, died",
+    "An example": "a whole harness",
+    "Reacting in time": "reflexes in executor code, faster than Jev decides",
+}
+
+
+def _sections(text):
+    """[(title, text)] of a markdown text cut at its level-2 headings outside code blocks (title None: what comes
+    before the first)."""
+    out, title, lines, fence = [], None, [], False
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        elif not fence and line.startswith("## "):
+            out.append((title, "".join(lines)))
+            title, lines = line[3:].strip(), []
+        lines.append(line)
+    out.append((title, "".join(lines)))
+    return out
+
+
+def _kit_split(engine, run_rel):
+    """(the kit's reference for the shorter instructions, KIT_MORE.md's text): the KIT_ON_DEMAND sections moved out
+    of the reference (the engine's own wording) into KIT_MORE.md, and a list of them, saying where they are, in the
+    place of the first."""
+    kit = kit_doc(engine)
+    kept, moved = [], []
+    for title, text in _sections(kit):
+        when = next((w for start, w in KIT_ON_DEMAND.items() if title and title.startswith(start)), None)
+        if when is None:
+            kept.append(text)
+            continue
+        if not moved:
+            kept.append(None)  # (the list goes here)
+        moved.append((title, when, text))
+    if not moved:
+        return kit, ""
+    listing = (f"## More of the kit: {run_rel}/{KIT_MORE} (read a section when you need it)\n"
+               + "".join(f"- {title}: {when}\n" for title, when, _ in moved) + "\n")
+    short = "".join(listing if text is None else text for text in kept)
+    short = short.rstrip() + kit[len(kit.rstrip()):]  # (it ends as the reference does)
+    more = ("# More of the kit (autopilot.kit)\n\nThe sections of the kit's reference that INSTRUCTIONS.md lists "
+            "under \"More of the kit\".\n\n" + "".join(text for _, _, text in moved))
+    return short, more
+
+
+def kit_more(engine):
+    """KIT_MORE.md: the kit's reference sections the shorter instructions list instead of quoting."""
+    return _kit_split(engine, "")[1]
+
+
+def system_prompt(engine, run_rel, agents="", short=False):
     """The instructions. agents: what this agent's subagents are and when to use them (the Claude Code agent's
-    researchers), as a paragraph of step 1; "" for an agent that has none."""
-    return (SYSTEM.replace("{engine}", engine.title).replace("{run}", run_rel).replace("{kit}", kit_doc(engine))
+    researchers), as a paragraph of step 1; "" for an agent that has none. short: the shorter instructions the
+    user's own agent reads (the contract and the KIT_ON_DEMAND sections pointed to, not quoted)."""
+    system, kit = SYSTEM, kit_doc(engine)
+    if short:
+        system, kit = SYSTEM.replace(CONTRACT, CONTRACT_SHORT), _kit_split(engine, run_rel)[0]
+    return (system.replace("{engine}", engine.title).replace("{run}", run_rel).replace("{kit}", kit)
             .replace("{research}", research_doc()).replace("{agents}", (" " + agents.strip()) if agents else "")
             .replace("{probe_seconds:.0f}", f"{PROBE_SECONDS:.0f}")
             .replace("{research_minutes:g}", f"{research_seconds() / 60:g}")
             .replace("{contract}", _contract()).replace("{min_decisions}", str(MIN_JEV_DECISIONS)))
 
 
+# A steer's mode (the `steer` frame's "mode"): a hint is a note the agent reads with its next tool result while play
+# goes on; a redirect also ends the episode playing now. A frame without one (an older plugin) is a hint.
+HINT, REDIRECT = "hint", "redirect"
+STEER_MODES = (HINT, REDIRECT)
+
+
 class Steering:
-    """What the user types while a run plays, to steer it (the plugin's `steer` frames): taken in order by the
-    implementer (with its next tool result, or as a message of its own once it has stopped). Thread-safe: the
-    frames arrive on another thread."""
+    """What the user types while a run plays, to steer it (the plugin's `steer` frames): (text, mode) pairs taken in
+    order by the implementer (with its next tool result, or as a message of its own once it has stopped). Thread-safe:
+    the frames arrive on another thread."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._items = []
 
-    def add(self, text):
-        text = str(text or "").strip()[:2000]
+    def add(self, text, mode=HINT):
+        text = str(text or "").strip()
         if text:
             with self._lock:
-                self._items.append(text)
+                self._items.append((text, mode if mode in STEER_MODES else HINT))
         return bool(text)
 
     def pending(self):
         return bool(self._items)
+
+    def redirecting(self):
+        """Whether a redirect waits to be read: the episode playing now ends for it (a hint lets it play on)."""
+        with self._lock:
+            return any(mode == REDIRECT for _, mode in self._items)
 
     def take(self):
         with self._lock:
@@ -461,10 +595,18 @@ class Steering:
 TIME_UP = ("Time is up: play and probes are closed. Call report now with what the episodes so far show (INCONCLUSIVE "
            "if the request isn't settled).")
 
-STEER_NOTE = """The user, watching the game, steers: {said}
-Take it as a change to the request from now on (what to do next, how, what to stop doing). Revise the harness for it
-and go on from the game as it is now: the level is not restarted any more in this run (run_harness continues where
-play is; setup() must work from wherever things are now). Then report on the request as steered."""
+# What the agent is told the user typed (Session.steer_note): a hint while play went on, or a redirect that ended the
+# episode. {after} is the same for both: where play goes on from.
+HINT_NOTE = """The user, watching the game, adds a hint (play went on): {said}
+Use it from now on where it bears on the request: something about the game, what to try, what to look at. It doesn't
+end the episode or change what the request is unless it says so."""
+
+REDIRECT_NOTE = """The user, watching the game, stopped the episode to redirect the run: {said}
+Take it as a change to the request from now on (what to do next, how, what to stop doing). Revise the harness for it,
+then report on the request as steered."""
+
+STEER_AFTER = """The user likely wants play to go on from where it is now: prefer run_harness restart=False (setup()
+must work from wherever things are now) unless what they said asks for a restart, or nothing else gets play going."""
 
 
 class Session:
@@ -529,9 +671,13 @@ class Session:
         self.steering = Steering()
         self.play_seconds = None  # an exploration's minutes of play, in seconds (None: only the budget bounds play)
         self.play_started = None  # time.time() when the run first played (its minutes of play count from there)
-        self.steered = False  # the user has steered this run: the level isn't restarted any more
-        self.end_episode = threading.Event()  # (set to end the episode running now: the user steered)
+        self.steered = False  # the user has steered this run (a hint or a redirect)
+        self.end_episode = threading.Event()  # (set to end the episode running now: the user redirected)
         self.describer = None  # autopilot.vision.Describer: describe_frames (None: not in this run)
+        # Looking while a harness plays (autopilot/watch.py): the recording's last seconds answered as questions
+        # (Jev with the frames, else the describer's vision model) for the harness and the trace; a watch.Looker, in
+        # the sandbox's child a RemoteLooker (the parent looks). None: no looks in this run
+        self.looker = None
         # each episode's video (media.Recorder's begin/end): the describer's recorder, or in the sandbox the parent's
         # (autopilot.sandbox.RemoteRecorder)
         self.recorder = None
@@ -549,11 +695,15 @@ class Session:
         self.findings = []  # [{"n", "at", "text", "files", "source", "told": the tool result that carried it}]
         self.findings_lock = threading.Lock()
         self.news_lock = threading.Lock()
-        self.news_batches = 0  # the indexer's batches told so far
+        # the indexer's batches told so far (those that came while the run waited for the export count as told)
+        self.news_batches = getattr(self.indexer(), "waited_batches", 0) or 0
         self.news_findings = 0  # the findings told so far
         self.index_was_running = False  # (the export was still running when the run started: its end is told)
         self.index_told_done = False
         self.harness_started = {}  # episode n -> time.time() its harness started playing
+        # episode n -> the indexer's status when its harness started: a harness written while the export still ran
+        # was built on part of the game's files (finish() alerts the user when the last one played was)
+        self.harness_index = {}
 
     def indexer(self):
         """The codex's Indexer (codex.Indexer) when the export streamed in for this run, else None."""
@@ -620,7 +770,7 @@ class Session:
                     self.index_told_done = True
                     parts.append(self._indexed_text(status))
                 elif status["running"]:
-                    parts.append(f"[indexing the game's files: the export {codexmod.progress(status)}; "
+                    parts.append(f"[indexing the game's files: {codexmod.export_words(status)}; "
                                  f"{status['files']} files in the codex now]")
                 if status.get("working"):
                     parts.append(f"[still being written: {', '.join(status['working'])}]")
@@ -651,6 +801,36 @@ class Session:
         with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
             f.write(text)
         return f"{self.run_rel}/news/{name}"
+
+    def deliver(self, text, stem, what="This", budget=None):
+        """text as a tool's answer: whole when it fits budget (default whole.ANSWER_CHARS); else written whole to
+        runs/<id>/whole/<stem>-<k>.txt, and the answer says where, with the lines from the start that fit."""
+        budget = whole.ANSWER_CHARS if budget is None else budget
+        if len(text) <= budget:
+            return text
+        return whole.deliver(text, budget, whole.kept(self.run_dir, self.run_rel, stem, text)[1], what=what)
+
+    def result(self, text, clock=True, steer=True):
+        """A tool result as every agent gets it: the tool's answer (its body delivered it within whole.ANSWER_CHARS),
+        what the user typed since (steer), the news and (clock) the clock, in at most whole.RESULT_CHARS. News that
+        doesn't fit beside the answer is written whole to a file of the run, and the result says where, with what
+        fits. (The file tools' results take no clock and leave what the user typed to the game tools'.)"""
+        steer = self.steer_note() if steer else ""
+        news = self.news()
+        tail = ("\n" + self.clock()) if clock else ""
+        out = text + steer + self.news_within(news, whole.RESULT_CHARS - len(text + steer + tail)) + tail
+        if len(out) > whole.RESULT_CHARS:  # (what the user typed is that long)
+            return self.deliver(out, "result", "This result", whole.RESULT_CHARS)
+        return out
+
+    def news_within(self, news, room):
+        """news (Session.news) in at most room characters: as it is when it fits, else written whole to
+        runs/<id>/news/news-<k>.txt, with the lines that fit and where all of it is."""
+        if len(news) <= room:
+            return news
+        body = news.strip()
+        path = self._kept(whole.next_name(os.path.join(self.run_dir, "news"), "news"), body + "\n")
+        return "\n\n" + whole.deliver(body, max(room - 2, 0), path, what="The news with this result")
 
     def _arrivals_text(self, batches, status):
         files = [f for b in batches for f in b["files"]]
@@ -779,25 +959,34 @@ class Session:
                       "the harness")
         return True
 
-    def activity(self, kind, text, detail=None, ends=None, stage=None, log=None):
+    def activity(self, kind, text, detail=None, ends=None, stage=None, log=None, whole_at=None):
         """One event of the run's activity feed (docs/protocol.md, `activity`): the next id (from 1), `t` seconds
         since the run started, the feed's stage now (or `stage`), kind, text (one line in plain words for the user)
-        and detail (what opens under it: code, a path, an output; at most PROBE_RESULT characters). ends: the id of
-        the call this is the result of, or its kind (one of CALL_KINDS: the latest call of that kind still open).
-        Writes the implementer.log line `log` (default "<kind>: <text>") as note() does, appends the event to
-        runs/<id>/activity.jsonl and sends the frame. Returns the event's id."""
+        and detail (what opens under it: code, a path, an output). A detail longer than DETAIL_CHARS is written whole
+        to runs/<id>/whole/activity-<id>.txt (or is already whole, line for line, at whole_at: a full path), and the
+        event's detail says where and gives the lines that fit. ends: the id of the call this is the result of, or
+        its kind (one of CALL_KINDS: the latest call of that kind still open). Writes the implementer.log line `log`
+        (default "<kind>: <text>") as note() does, appends the event to runs/<id>/activity.jsonl and sends the frame.
+        Returns the event's id."""
         if log is None:
             log = f"{kind}: {text}"
         if self.forward is not None:
-            self.forward({"kind": kind, "text": text, "detail": detail, "ends": ends, "stage": stage, "log": log})
+            self.forward({"kind": kind, "text": text, "detail": detail, "ends": ends, "stage": stage, "log": log,
+                          **({"whole_at": whole_at} if whole_at else {})})
             return None
         text = plain_words(scrub(str(text)))
         if detail is not None:
-            detail = _cut_lines(plain_words(scrub(str(detail))), PROBE_RESULT)
+            detail = plain_words(scrub(str(detail)))
         with self.event_lock:
             if isinstance(ends, str):
                 ends = self.calls.pop(ends, None)
-            event = {"id": len(self.events) + 1, "t": round(time.time() - self.started, 1),
+            n = len(self.events) + 1
+            if detail is not None and len(detail) > DETAIL_CHARS:
+                if whole_at is None:
+                    whole_at = os.path.join(self.run_dir, whole.FOLDER, f"activity-{n}.txt")
+                    whole.write(whole_at, detail)
+                detail = whole.deliver(detail, DETAIL_CHARS, whole_at, ui=True)
+            event = {"id": n, "t": round(time.time() - self.started, 1),
                      "stage": stage or self.stage, "kind": kind, "text": text, "detail": detail, "ends": ends}
             if ends is None and kind in CALL_KINDS:
                 self.calls[kind] = event["id"]
@@ -826,10 +1015,10 @@ class Session:
         """What the agent said (a text block): a `text` event whose text is its first line and whose detail is the
         whole when there is more than one."""
         if SPENT.search(str(text)):  # (Aura's relay stopped the agent's model calls: logged, never shown)
-            return self.note(f"says: {str(text)[:1500]}")
+            return self.note(f"says: {text}")
         lines = [line for line in str(text).splitlines() if line.strip()]
         first = lines[0].strip() if lines else str(text).strip()
-        return self.activity("text", first, detail=text if len(lines) > 1 else None, log=f"says: {text[:1500]}")
+        return self.activity("text", first, detail=text if len(lines) > 1 else None, log=f"says: {text}")
 
     def steer_note(self):
         """What the user typed since the last tool result, as the implementer is told it ("" when nothing)."""
@@ -837,11 +1026,16 @@ class Session:
         if not said:
             return ""
         self.steered = True
-        self.activity("steer", "Steered: " + " | ".join(s.strip() for s in said), detail="\n".join(said),
-                      log=f"steered: {said}")
-        self.say("Revising the play for what you said")
-        quoted = "\n".join(f'"{s}"' for s in said)
-        return "\n\n" + STEER_NOTE.format(said=quoted)
+        texts = [text for text, _ in said]
+        redirect = any(mode == REDIRECT for _, mode in said)
+        self.activity("steer", ("Redirected: " if redirect else "Hint: ") + " | ".join(texts), detail="\n".join(texts),
+                      log=f"steered ({REDIRECT if redirect else HINT}): {texts}")
+        self.say("Revising the play for what you said" if redirect else "Taking in your hint")
+        if redirect and len(said) > 1:  # (hints sent with it are quoted as such)
+            quoted = "\n".join(f'"{text}"' + ("" if mode == REDIRECT else " (a hint)") for text, mode in said)
+        else:
+            quoted = "\n".join(f'"{text}"' for text in texts)
+        return "\n\n" + (REDIRECT_NOTE if redirect else HINT_NOTE).format(said=quoted) + "\n" + STEER_AFTER
 
     def next_message(self):
         """What the agent is sent once it has stopped: what the user typed, or, once the run's time is up and it hasn't
@@ -950,7 +1144,11 @@ class Session:
             pass
 
         def check_harness(file="harness.py", **kwargs):
-            """runtime.check on this run's harness (as the kit's reference says): the harness as it is on disk now."""
+            """runtime.check on this run's harness (as the kit's reference says): the harness as it is on disk now.
+            The path the agent reads it under (runs/<id>/harness.py, ./runs/<id>/harness.py) names this run's file."""
+            own = file.removeprefix("./")
+            if own.startswith(self.run_rel + "/"):
+                file = own[len(self.run_rel) + 1:]
             path = os.path.join(self.run_dir, file)
             if not os.path.exists(path):
                 return f"{self.run_rel}/{file} doesn't exist yet: write it first."
@@ -969,7 +1167,7 @@ class Session:
                 found = searched(*a, **k)
                 status = view.status()
                 if status.get("running") and isinstance(found, list):
-                    found.append(f"(searched what is indexed so far: the export {codexmod.progress(status)}; what is "
+                    found.append(f"(searched what is indexed so far: {codexmod.export_words(status)}; what is "
                                  "still coming may match too)")
                 return found
 
@@ -1070,17 +1268,23 @@ class Session:
         text = out.getvalue()
         if value[0] is not None:
             text += ("" if text.endswith("\n") or not text else "\n") + _show(value[0])
-        text += late
         dt = time.time() - t0
         lines = len(text.splitlines())
         what = (f"Cut off after {seconds:.0f} s" if late else
                 f"Failed after {dt:.1f} s" if "Traceback (most recent call last)" in text else
                 f"Got {lines} line{'s' if lines != 1 else ''} back in {dt:.1f} s")
-        self.activity("probe", what, detail=text or "(no output)", ends="probe",
-                      log=f"probe ({dt:.1f}s):\n{code}\n-> {text[:2000]}")
+        text = text or ("" if late else "(no output)")
+        # Longer than an answer holds: whole in a file of the run (the feed's detail points to it too); the note on
+        # a probe cut off by the time stays in sight, after what fits
+        where = (whole.kept(self.run_dir, self.run_rel, "probe", text) if len(text) > whole.ANSWER_CHARS - len(late)
+                 else None)
+        self.activity("probe", what, detail=text + late, ends="probe", whole_at=None if late or not where
+                      else where[0], log=f"probe ({dt:.1f}s):\n{code}\n-> {text}{late}")
         over = self.started_over()  # (a probe's game.restart or check_harness)
         self.touched = True
-        return _cut(text or "(no output)", 12000) + ("\n" + over if over else "")
+        if where:
+            text = whole.deliver(text, whole.ANSWER_CHARS - len(late), where[1], what="This probe's output")
+        return text + late + ("\n" + over if over else "")
 
     def started_over(self):
         """STARTED_OVER when the level has started over since the agent was last told, "" when it hasn't or when
@@ -1096,11 +1300,6 @@ class Session:
             # (the recording is the run's, here: the episode, in the sandbox or not, is filmed closer)
             with self.describer.filming(frames_fps):
                 return self.run_harness(seconds, restart, file, until)
-        kept = ""
-        if restart and (self.steered or self.steering.pending()):
-            # (the user is steering live play: it goes on from where it is, never from a restarted level or game)
-            restart = False
-            kept = "(Not restarted: the user is steering live play, so the episode went on from where the game was.)\n"
         played = self.played
         t0 = time.time()
         left = self.play_left()
@@ -1119,6 +1318,12 @@ class Session:
         n = self.episodes + 1
         if os.path.exists(os.path.join(self.run_dir, file)):
             self.harness_started[n] = t0
+            idx = self.indexer()
+            if idx is not None:
+                status = idx.status()
+                if status.get("running"):  # (what a harness written on part of the game's files had: read_summary)
+                    status["kinds"] = codexmod.codex_kinds(os.path.join(self.root, "codex"))
+                self.harness_index[n] = status
             if self.researcher is not None:  # (it checks the harness against the code while it plays)
                 self.researcher.playing(n)
         if self.sandbox:
@@ -1132,12 +1337,12 @@ class Session:
             if self.researcher is not None:  # (what the episode raised, answered from the code for the next harness)
                 summary = _whole(os.path.join(self.run_dir, f"trace{self.episodes}_summary.txt"))
                 self.researcher.episode(self.episodes, summary)
-        return kept + text
+        return text
 
     def _episode_over(self, until=None):
-        """Whether the episode running now must end: the run stops, the user steered, or (until: a time.time()) the
-        run's time for play is up."""
-        return (bool(self.stop()) or self.end_episode.is_set() or self.steering.pending()
+        """Whether the episode running now must end: the run stops, the user redirected (a hint lets it play on), or
+        (until: a time.time()) the run's time for play is up."""
+        return (bool(self.stop()) or self.end_episode.is_set() or self.steering.redirecting()
                 or (until is not None and time.time() >= until))
 
     def _run_harness(self, seconds, restart, file, until=None):
@@ -1202,7 +1407,7 @@ class Session:
                         w["in_play"] = True
             rt = runtime.Runtime(self.game, harness, trace_path, client=self.client, max_seconds=seconds,
                                  stop=lambda: self._episode_over(until), say=self.say, resume=resume,
-                                 telemetry=self.telemetry(), progress=progress)
+                                 telemetry=self.telemetry(), progress=progress, looker=self.looker)
             # The episode's own video (media.Recorder): from here to its end, which it ends on (before the game pauses)
             recorder = self.recorder or getattr(self.describer, "recorder", None)
             if recorder is not None:
@@ -1215,8 +1420,8 @@ class Session:
             if result.get("reason") == "stopped" and until is not None and time.time() >= until:
                 note += "Note: the run's minutes of play are up: the episode ended there.\n"
             elif result.get("reason") == "stopped" and not self.stop():
-                note += ("Note: the user steered while Jev played: the episode ended there, and the game is paused "
-                         "where it was.\n")
+                note += ("Note: the user redirected the run while Jev played: the episode ended there, and the game "
+                         "is paused where it was.\n")
         except Exception:
             return self._no_episode("The runtime failed:\n" + traceback.format_exc(limit=8))
         finally:
@@ -1247,16 +1452,24 @@ class Session:
         if played_for is None:
             played_for = time.time() - wall0
         self.activity("episode", f"Episode {n}: {played_for:.0f} s of play ({result.get('reason') or 'ended'})",
-                      detail=summary, ends="episode",
+                      detail=summary, ends="episode", whole_at=os.path.join(self.run_dir, f"trace{n}_summary.txt"),
                       log=f"run_harness {n} ({seconds:.0f}s): {result.get('reason')}, {result.get('decisions')} Jev "
                           "decisions" + (" (continued from episode %s)" % progress.get("episode") if progress else ""))
         if self.most_decisions < MIN_JEV_DECISIONS:
             note += (f"Note: Jev made {decisions} decisions in this episode; report needs an episode with at least "
                      f"{MIN_JEV_DECISIONS} (decisions among 2+ options), so this one can't settle the request.\n")
+        elif result.get("reason") == "status done":
+            # (runs played again after the request was settled: the harness's "done" is checked against the request)
+            note += ("Note: the harness says done. Before playing again, check this episode's facts against each part "
+                     "of the request: if every part matches, report now; play again only for a part the facts don't "
+                     "show.\n")
         over = self.started_over()  # (first: it says how to read all below it)
         self.touched = True
-        return (over + note + f"Episode {n} ({self.run_rel}/trace{n}.jsonl; harness saved as harness{n}.py)\n"
-                + _cut(summary, 14000))
+        head = (over + note + f"Episode {n} ({self.run_rel}/trace{n}.jsonl; harness saved as harness{n}.py; this "
+                f"summary also in trace{n}_summary.txt)\n")
+        # The whole summary is in trace{n}_summary.txt: one longer than an answer holds points there
+        return head + whole.deliver(summary, whole.ANSWER_CHARS - len(head), f"{self.run_rel}/trace{n}_summary.txt",
+                                    what=f"Episode {n}'s summary")
 
     def _no_episode(self, text):
         """run_harness played nothing (text says why): the feed's episode row ends on it; the agent reads text."""
@@ -1301,7 +1514,7 @@ class Session:
                 g.pause(True)
             except Exception:
                 pass
-        return _cut(json.dumps(out, indent=1, default=str), 10000)
+        return self.deliver(json.dumps(out, indent=1, default=str), "snapshot", "The snapshot")
 
     def opening(self):
         """What the live game shows as the run starts, for the request message: the level, the player (or none: a
@@ -1326,6 +1539,12 @@ class Session:
             out["level"] = c.get("world")
             out["player"] = c.get("character") or "(no player pawn: a menu, a loading screen, dead?)"
             out["game_time"] = round(float(c.get("game_time") or 0.0), 1)
+            fps = getattr(getattr(g, "link", None), "fps", None)
+            if fps:  # (a slow game is played differently: said, so the harness is written for it)
+                out["frames_a_second"] = fps if fps >= SLOW_FPS else (
+                    f"{fps:g}: SLOW (a frame is {1000 / fps:.0f} ms: the player moves far between two). Time every "
+                    "move by the game's clock and hand jumps and other frame-exact presses to the game "
+                    "(jump_at, moveset, Game.sequence); keep tick_hz near the frame rate; batch reads.")
             out["controls"] = {x.get("name"): x.get("keys") for x in c.get("controls") or []}
             # (the plugin's notes on how input reaches the game, e.g. Unity's: point before clicking, or keys can't)
             notes = c["input"].get("notes") if isinstance(c.get("input"), dict) else None
@@ -1345,9 +1564,9 @@ class Session:
                             "body": {k: v.get("body", {}).get(k) for k in ("on_ground", "falling", "crouched")}}
                 part("pose", player)
                 part("sees", seen)
-            part("screen_texts", lambda: dict(list(g.screen().items())[:60]))
+            part("screen_texts", g.screen)
             part("ui", lambda: [{k: e.get(k) for k in ("id", "kind", "label", "enabled") if e.get(k) not in (None, "")}
-                                for e in g.ui()[:40]])
+                                for e in g.ui()])
         except Exception as e:
             out["error"] = f"{type(e).__name__}: {e}"
         finally:
@@ -1357,9 +1576,10 @@ class Session:
             except Exception:
                 pass
         if net.get("mode") in ("client", "listen_server"):
-            out["network"] = network_note(net, paused)
+            out["network"] = network_note(net, paused, (getattr(g.link, "hello", None) or {}).get("features") or ())
         out = runtime.jsonable(out)
-        return _cut("\n".join(f"{k}: {json.dumps(v, default=str)}" for k, v in out.items()), 10000)
+        # (whole: the briefing quotes what fits of it and keeps all of it in a file of the run)
+        return "\n".join(f"{k}: {json.dumps(v, default=str)}" for k, v in out.items())
 
     def alert(self, text):
         """Tell the user text with the result (once)."""
@@ -1386,8 +1606,10 @@ class Session:
                 f"run_harness frames_fps films an episode at up to {vision.FILM_FPS[1]}): describe_frames describes "
                 "an episode's frames.")
 
-    def describe_frames(self, questions, episode=None, start=None, end=None, frames=None):
-        """describe_frames: an episode's frames (between game times start and end), described with questions."""
+    def describe_frames(self, questions, episode=None, start=None, end=None, frames=None, player=None):
+        """describe_frames: an episode's frames (between times start and end of it: seconds from its start, as its
+        summary's t=), described with questions. player: whose view, in a game of several players (default 1);
+        another player's times are on player 1's clock too."""
         if self.describer is None:
             return "describe_frames isn't available in this run."
         if self.looks_itself and self.describer.route is None:
@@ -1403,76 +1625,150 @@ class Session:
                     "INCONCLUSIVE here (report visual: true); the user is told why.")
         if isinstance(questions, str):
             questions = [questions]
+        k, other, refused = self._player(player)
+        if refused:
+            return refused
         n, span = self._episode_span(episode)
         if span is None:
             return n
         wall1 = span.get("wall_end") or time.time()
-        label = f"episode {n}"
+        label, kept, base, why = self._view(k, other, n, span)
+        if why:
+            return why
         self.say(RESULTS)
         text, ok = self.describer.describe(span["wall_start"] - 0.5, wall1 + 0.5, questions, frames or
-                                           vision.DEFAULT_FRAMES, t0=start, t1=end, label=label)
+                                           vision.DEFAULT_FRAMES, t0=start, t1=end, label=label, base=base, kept=kept)
         if ok:
             self.described += 1
             self.look_failed = None
         else:
             self.look_failed = text
-            if self.describer.no_picture:  # (the game drew no picture while the episode played)
+            if self.describer.no_picture and other is None:  # (the game drew no picture while the episode played)
                 self.alert(self.describer.alert("no picture came from the game while it played (its window was "
                                                 "minimized or hidden)"))
-        self.activity("look", f"Looked at {label}'s frames" if ok else f"Couldn't look at {label}'s frames",
-                      detail=text, ends="look", log=f"describe_frames ({label}): {questions} -> {text[:3000]}")
+        whose = f"{label}'s frames" if other is None else f"player {k}'s frames of episode {n}"
+        self.activity("look", f"Looked at {whose}" if ok else f"Couldn't look at {whose}",
+                      detail=text, ends="look", log=f"describe_frames ({label}): {questions} -> {text}")
         return text
+
+    def _player(self, player):
+        """(the player, its media.Recorder, None) for another player whose view is filmed (the recording's `others`);
+        (1, None, None) for player 1, or none given (the recording's own frames, as always); (None, None, why there
+        are no frames of it) for a player not filmed, or not a player's number."""
+        if player is None:
+            return 1, None, None
+        k = None
+        if not isinstance(player, bool):
+            try:
+                k = int(player) if float(player) == int(float(player)) else None
+            except (TypeError, ValueError, OverflowError):
+                k = None
+        if k is None or k < 1:
+            return None, None, f"No player {player!r} here: player is a player's number (1: the one you play)."
+        if k == 1:
+            return 1, None, None
+        recorder = getattr(self.describer, "recorder", None)
+        others = getattr(recorder, "others", None) or {}
+        if k in others:
+            return k, others[k], None
+        try:  # (why the run knows: a plugin that records player 1 only)
+            why = (recorder.players_missing() or {}).get(k)
+        except Exception:  # noqa: BLE001 - no reason, then
+            why = None
+        filmed = [1, *sorted(others)]
+        why = why or ("only player 1 is filmed in this run" if len(filmed) == 1 else
+                      f"only players {', '.join(map(str, filmed[:-1]))} and {filmed[-1]} are filmed in this run")
+        return None, None, f"No frames of player {k}: {why}."
+
+    def _view(self, k, other, n, span):
+        """(label, the Frames to look at, the base their times are told from, None) for player k's view of episode n
+        (its span), or (.., why there are none). Player 1's (other None): the recording's own frames from the
+        episode's first game time, as always. Another player's: its frames, from the game time of its own that is
+        the same moment (vision.clock_base: its times are on player 1's clock, the summary's t=)."""
+        base = span.get("t_start") or 0.0
+        if other is None:
+            return f"episode {n}", None, base, None
+        label = f"episode {n}, player {k}"
+        wall0, wall1 = span["wall_start"] - 0.5, (span.get("wall_end") or time.time()) + 0.5
+        theirs = vision.clock_base(other.frames, getattr(self.describer, "frames", None), wall0, wall1,
+                                   span["wall_start"], base)
+        if theirs is None:
+            try:
+                why = (self.describer.recorder.players_missing(n) or {}).get(k)
+            except Exception:  # noqa: BLE001
+                why = None
+            if why:  # (it may say where the pictures are: named in the game's folder, as the agent's tools do)
+                from .. import cli
+                why = cli.portable(why, self.run_dir, self.run_rel)
+            why = why or f"no picture of player {k} came while it played"
+            return label, None, base, f"No frames of {label}: {why}."
+        return label, other.frames, theirs, None
 
     def _episode_span(self, episode=None):
         """(its number, the span episode_spans() has of it) for an episode (default: the latest), or (why there is
-        none, None)."""
+        none, None). The span's t_start is the episode's first game time: its summary's t=0."""
         n = int(episode or self.episodes or 0)
+        if not os.path.isdir(self.run_dir):
+            return (f"This run's files are gone ({self.run_rel} is no longer there): its episodes can't be looked at "
+                    "any more."), None
         span = next((s for s in episode_spans(self.run_dir) if s["episode"] == f"trace{n}"), None)
         if span is None or span.get("wall_start") is None:
             return (f"No episode {n} has been played in this run." if n else
                     "No episode has been played yet: run_harness first (its frames are what can be looked at)."), None
         return n, span
 
-    def frames(self, episode=None, start=None, end=None, count=None):
+    def frames(self, episode=None, start=None, end=None, count=None, live=True, player=None):
         """frames, for the user's own agent (autopilot/agents/external.py), whose describer subagent looks at them
-        itself: (text, [JPEG bytes]) of up to vision.MAX_FRAMES of an episode's frames (between game times start and
-        end), or (why there are none, []). Frames had count as a description for report's visual rule."""
+        itself: (text, [JPEG bytes]) of up to vision.MAX_FRAMES of an episode's frames (between times start and end of
+        it: seconds from its start, as its summary's t=), or (why there are none, []). Frames had count as a
+        description for report's visual rule. live False: the run has ended (reported, stopped): the frames it kept
+        are read and nothing else happens (no feed line, no alert, no status for the tab). player: whose view, in a
+        game of several players (default 1); another player's times are on player 1's clock too."""
         if self.describer is None:
             return "The game isn't filmed in this run.", []
         why = self.describer.unfilmed()
         if why:
             self.look_failed = why
-            self.alert(self.describer.alert(why, filming=True))
+            if live:
+                self.alert(self.describer.alert(why, filming=True))
             return (f"Can't look at the game's picture in this run: {why}. A request about how something looks is "
-                    "INCONCLUSIVE here (report visual: true); the user is told why."), []
+                    "INCONCLUSIVE here (report visual: true)" + ("; the user is told why." if live else ".")), []
+        k, other, refused = self._player(player)
+        if refused:
+            return refused, []
         n, span = self._episode_span(episode)
         if span is None:
             return n, []
-        label = f"episode {n}"
-        self.say(RESULTS)
+        label, kept, base, why = self._view(k, other, n, span)
+        if why:
+            return why, []
+        if live:
+            self.say(RESULTS)
         chosen, frames, why = self.describer.frames_of(span["wall_start"] - 0.5, (span.get("wall_end") or time.time())
-                                                       + 0.5, count or vision.DEFAULT_FRAMES, start, end, label)
+                                                       + 0.5, count or vision.DEFAULT_FRAMES, start, end, label,
+                                                       base, live, kept=kept)
         if why:
             self.look_failed = why
-            if self.describer.no_picture:
+            if live and self.describer.no_picture and other is None:
                 self.alert(self.describer.alert("no picture came from the game while it played (its window was "
                                                 "minimized or hidden)", filming=True))
-            self.activity("look", f"No frames of {label}", detail=why, ends="look", log=f"frames ({label}): {why}")
+            if live:
+                self.activity("look", f"No frames of {label}", detail=why, ends="look", log=f"frames ({label}): {why}")
             return why, []
         self.described += 1
         self.look_failed = None
-        times = ", ".join(f"{f['t']:.2f}" if f["t"] is not None else "?" for f in chosen)
-        self.activity("look", f"Took {len(chosen)} frames of {label}", detail=f"At game times {times} s",
-                      ends="look", log=f"frames ({label}): {len(chosen)} of {len(frames)}, at game times {times}")
-        return (f"{len(chosen)} frames of {len(frames)} ({label}), in order, at game times {times} s "
-                f"(run {self.marker or self.run_id}):"), [f["jpeg"] for f in chosen]
+        times = vision.times_of(chosen, base)
+        if live:
+            self.activity("look", f"Took {len(chosen)} frames of {label}", detail=f"At t= {times} s of it",
+                          ends="look", log=f"frames ({label}): {len(chosen)} of {len(frames)}, at t= {times} "
+                                           f"(game time - {base})")
+        return (f"{len(chosen)} frames of {len(frames)} ({label}), in order, at t= {times} s (seconds from the "
+                f"episode's start, as its summary's t=) (run {self.marker or self.run_id}):"), \
+            [f["jpeg"] for f in chosen]
 
     def restart_level(self, level=None):
         if self.time_up():
             return f"Not restarted. {TIME_UP}"
-        if self.steered or self.steering.pending():
-            return ("Not restarted: the user is steering live play. Go on from where the game is (run_harness "
-                    "continues it).")
         info = getattr(self.game, "level_info", None)
         target = levelsmod.resolve(level, info.levels if info else None) if level else None
         if level and not target:
@@ -1539,9 +1835,20 @@ class Session:
                            + " backs it" + (f" (the last one failed: {self.look_failed})" if self.look_failed else "")
                            + ". Describe the episode's moment (open questions), hold the description against what "
                            "true and false would look like, then report.")
+        if not refused and args.get("episode") is not None:
+            n = self._report_episode(args["episode"])
+            if isinstance(n, str):
+                refused = n
+            else:
+                args = {**args, "episode": n}
+        elif "episode" in args:  # (none named: the last episode's recording is shown)
+            args = {k: v for k, v in args.items() if k != "episode"}
         if refused:
             self.note(refused)  # (the log shows why the run went on after a report)
             return refused
+        # (the developer reads it: "the agent", never Jev, whatever the agent wrote; report.json and the run's
+        # regression keep it so too)
+        args = report_words(args)
         self.report = args
         self.reported_at_time_up = self.time_up()
         self.to_stage("report")
@@ -1553,15 +1860,69 @@ class Session:
         self.still("report", outcome=args.get("outcome"))
         with open(os.path.join(self.run_dir, "report.json"), "w", encoding="utf-8") as f:
             json.dump(args, f, indent=1)
-        return "Reported. You can stop now."
+        videos = self.players_videos(args.get("episode") or self.episodes) if self.looks_itself else ""
+        return "Reported. You can stop now." + (f"\n{videos}" if videos else "")
+
+    def players_videos(self, n):
+        """The line naming each player's video of episode n, in a game of several players whose other players are
+        recorded (media.Recorder's `others`), for the user's own agent to tell the user: paths in this game's folder,
+        as its file tools take them. "" in a game of one player. The file names are the Recorder's (media.Clip), so
+        they are known before its encoder has closed the episode's video."""
+        recorder = self.recorder or getattr(self.describer, "recorder", None)
+        others = [k for k, other in sorted((getattr(recorder, "others", None) or {}).items())
+                  if getattr(other, "confirmed", True)]  # (a player the plugin never pictured has no video)
+        if not others:
+            return ""
+        folder = f"{self.run_rel}/{os.path.relpath(recorder.folder, self.run_dir).replace(os.sep, '/')}"
+        names = [f"player 1: {folder}/recording-{n}.mp4"] + [f"player {k}: {folder}/recording-{n}-p{k}.mp4"
+                                                            for k in others]
+        return (f"Each player's video of episode {n}, in this game's folder (the Autopilot tab plays player 1's): "
+                + ", ".join(names) + ".")
+
+    def _report_episode(self, episode):
+        """The report's `episode` (the one whose recording is the run's) as a number 1..episodes played, or why it
+        can't be taken (the report is refused: the agent reports again with one that was played, or none)."""
+        n = None
+        if not isinstance(episode, bool):
+            try:
+                n = int(episode) if float(episode) == int(float(episode)) else None
+            except (TypeError, ValueError, OverflowError):
+                n = None
+        if not self.episodes:
+            return (f"Not reported: episode {episode!r} names an episode, and none has been played in this run. "
+                    "Report without episode.")
+        if n is None or not 1 <= n <= self.episodes:
+            return (f"Not reported: episode must be the number of an episode played in this run, 1 to "
+                    f"{self.episodes} (you gave {episode!r}): the one that shows the result best, whose recording "
+                    "becomes the run's. Report again with one of them, or without episode (the last one's recording "
+                    "is shown).")
+        return n
 
 
-def network_note(net, paused=None):
+def network_note(net, paused=None, features=()):
     """The opening's line on a multiplayer game (the plugin's context `net`): whose player the run plays, where the
-    truth is kept, and whether the game pauses. A single-player game has none."""
+    truth is kept, and whether the game pauses. A single-player game has none; a Roblox game (`rc_side` "server": a
+    client of the game's server, its reads made on the server) has its own, one player or several. Several players in
+    one editor (Unreal's `players`: its Play settings' Number of Players) get a line on driving them."""
+    compare = ("To compare host and client, read an actor on every world in one frame with game.read_worlds (KIT.md: "
+               "a gap that closes is lag, one that stays is desync).")
     if net.get("mode") == "listen_server":
-        return ("Multiplayer: the game is hosted by the player you play (a listen server), so this world has "
-                "authority: what you read is the game's truth and a change from a probe sticks.")
+        return " ".join(n for n in ["Multiplayer: the game is hosted by the player you play (a listen server), so this "
+                                    "world has authority: what you read is the game's truth and a change from a probe "
+                                    "sticks.", compare if int(net.get("players") or 1) > 1 else "",
+                                    players_note(net, features)] if n)
+    if net.get("rc_side") == "server":
+        # (Roblox: every play session is a client of the game's server, and the plugin's reads go to the server)
+        clients = int(net.get("clients") or 1)
+        note = ["The game runs on a server and you play a client of it" + (
+            f" (player 1 of {clients} players: game.player(n) is player n)" if clients > 1 else "") + ". "
+            "game.pawn, input, the view and the screen are the client's: what this player sees and controls, a moment "
+            "after the server changed it. Reads, writes and calls (game.get, game.set, game.call) go to the server, "
+            "where the game's truth is (its rules, health, other players), so a change from a probe sticks; a path "
+            "the client alone has (its GUI, its camera, a client: path) is read on the client."]
+        if isinstance(paused, dict) and paused.get("why"):
+            note.append(f"The game can't be paused ({paused['why']}): it runs on while you read or think.")
+        return " ".join(note)
     server = net.get("server_world") or ""
     clients = int(net.get("clients") or 1)
     note = ["Multiplayer: you play a client of a dedicated server" + (
@@ -1575,14 +1936,40 @@ def network_note(net, paused=None):
                     f"(controller {net.get('server_controller') or '-'}); "
                     f"find other server actors with game.call(GAMEPLAY, \"GetAllActorsOfClass\", "
                     f"WorldContextObject=\"{server}\", ActorClass=...).")
+        note.append(compare)
     else:
         note.append("The server runs in another process: its state can't be read from here, only what it sent the "
                     "client.")
     if isinstance(paused, dict) and paused.get("why"):
         note.append(f"The game can't be paused ({paused['why']}): it runs on while you read or think.")
+    if players_note(net, features):
+        note.append(players_note(net, features))
     note.append("Play the game as the editor is set up to play it: don't change the editor's Play settings (the net "
                 "mode is the user's).")
     return " ".join(note)
+
+
+def players_note(net, features=()):
+    """The opening's line on the other players an editor plays (the plugin's context `net` with `players` above 1:
+    Unreal's multiplayer Play In Editor, every player in one process): how to drive them, and, when the plugin records
+    each player (its hello's features have "players" and "instances": media.Recorder), how to look at their views;
+    "" for one player."""
+    players = int(net.get("players") or 1)
+    if players <= 1:
+        return ""
+    filmed = (" Each player is filmed: frames and describe_frames take player=n for player n's view."
+              if {"players", "instances"} <= set(features or ()) else "")
+    return (f"The editor plays {players} players, as its Play settings start them: you are player 1 (game), "
+            "and game.player(n) is player n as a game of its own: its pawn, pose, view, screen, keys, ui_act and every "
+            "controller (walk_to(game.player(2), ...)); game.players() lists them. A player nobody drives stands idle "
+            "where it is. Drive the others when the request is about players together (co-op, handing things over, one "
+            "seeing another) or when the game needs every player to go on (a door for two, a revive); otherwise play "
+            "player 1 and leave them be. The pointer (a click at a place on the view) is player 1's only: another "
+            "player's UI takes game.player(n).ui_act. The number of players is the user's: game.restart(players=N) "
+            "can't change it. Every read waits for a frame and reads sent together share one: step the players at "
+            "once with yield from together([gen1, gen2]) and read them at once with game.each_player(fn) or "
+            "game.poses(), once a tick, rather than one player after another (each player then costs another frame "
+            "a tick)." + filmed)
 
 
 def _whole(path):
@@ -1594,13 +1981,75 @@ def _whole(path):
         return ""
 
 
-def _read(path, n=BRIEF_FILE):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read().strip()
-    except OSError:
+def _quoted(session, rel, title, fence=None, why="", seen=None, budget=None):
+    """A file of the game's folder (rel: its path there) as a part of the briefing under title: whole when it fits
+    budget (default BRIEF_PART), else its first lines, with how long it is and from where to read on (why: what
+    reading the rest is for). fence: a code block's language, or None. seen: a dict, or None; when given, seen[rel]
+    is set to the file's whole length in characters, before any cut. None when the file is missing or empty."""
+    text = _whole(os.path.join(session.root, *rel.split("/"))).rstrip()
+    if seen is not None:
+        seen[rel] = len(text)
+    if not text.strip():
         return None
-    return text if len(text) <= n else text[:n] + f"\n... ({len(text) - n} more characters: Read the file for them)"
+    note, shown = whole.split(text, BRIEF_PART if budget is None else budget, rel, what=rel,
+                              holds="the briefing quotes")
+    if fence is not None and shown:
+        shown = f"```{fence}\n{shown}\n```"
+    return "\n".join(filter(None, [title, note + (f" {why}" if note and why else ""), shown]))
+
+
+def _listing(session, title, items, stem, what, latest=False, budget=None, full=None):
+    """(a list of the briefing under title, the items it shows): items one a line when they fit budget (default
+    BRIEF_LIST), else all of them written whole to a file of the run (stem) and those that fit (the first, or the
+    latest), saying where the rest are. full: the items as the file has them, when the list shows them shorter (one
+    to one)."""
+    k = whole.listed(items, BRIEF_LIST if budget is None else budget, latest)
+    if k == len(items):
+        return "\n".join([title, *items]), items
+    rel = whole.kept(session.run_dir, session.run_rel, stem, "\n".join(full or items) + "\n")[1]
+    shown = items[len(items) - k:] if latest else items[:k]
+    said = (f"({len(items)} {what}, one a line, whole in {rel}"
+            + (f"; the {'latest' if latest else 'first'} {k} follow)" if k else ": read them there)"))
+    return "\n".join([title, said, *shown]), shown
+
+
+def _one_line(text, limit, where):
+    """text made one line; when longer than limit, cut at a word and ending with where the rest is (where)."""
+    text = " ".join(str(text).split())
+    if len(text) <= limit:
+        return text
+    tail = f" ... ({where})"
+    cut = text[:max(0, limit - len(tail))]
+    if " " in cut:
+        cut = cut[:cut.rindex(" ")]
+    return cut + tail
+
+
+def _live_line(line, where):
+    """A line of what the live game shows ("key: <json>"): whole when it fits LIVE_LINE or its value is no list or
+    table (a text, such as the network note, is never cut), else its first items that fit and how many more are in
+    where (the whole of it, a file of the run)."""
+    key, sep, value = line.partition(": ")
+    if not sep or len(line) <= LIVE_LINE:
+        return line
+    try:
+        value = json.loads(value)
+    except ValueError:
+        return line
+    if isinstance(value, list):
+        items, ends = [json.dumps(v, default=str) for v in value], "[]"
+    elif isinstance(value, dict):
+        items, ends = [f"{json.dumps(k)}: {json.dumps(v, default=str)}" for k, v in value.items()], "{}"
+    else:
+        return line
+    room = LIVE_LINE - len(key) - len(sep) - len(ends) - len(f" (+{len(items)} more: whole in {where})")
+    size, k = -2, 0
+    for item in items:
+        size += len(item) + 2
+        if size > room:
+            break
+        k += 1
+    return f"{key}{sep}{ends[0]}{', '.join(items[:k])}{ends[1]} (+{len(items) - k} more: whole in {where})"
 
 
 def _stem(word):
@@ -1613,9 +2062,10 @@ def _stem(word):
     return word
 
 
-def word_hits(codex_root, prompt, limit=BRIEF_HITS):
+def word_hits(codex_root, prompt, limit=None):
     """Where the request's words appear in the codex: its files (not the top-level lists) ranked by how many of the
-    words they have, rarer words counting more and a word in the file's name most. Lines, or None."""
+    words they have, rarer words counting more and a word in the file's name most (all of them, or the first
+    limit). Lines, or None."""
     words = []
     for w in re.findall(r"[A-Za-z][A-Za-z']+", prompt):
         w = w.lower().removesuffix("'s").strip("'")
@@ -1652,7 +2102,7 @@ def word_hits(codex_root, prompt, limit=BRIEF_HITS):
     lines = [f"- codex/{rel} ({', '.join(f'{w}: {n[w]}' for w in rare if n[w])})" for *_, rel, n in scored[:limit]]
     if common:
         lines.append(f"(in most files, so not ranked: {', '.join(common)})")
-    if len(scored) > limit:
+    if limit is not None and len(scored) > limit:
         lines.append(f"({len(scored) - limit} more files have some of them: grep for the rest)")
     missing = [w for w in rare if not any(n[w] for _, n, _ in files)]
     if missing:
@@ -1660,37 +2110,61 @@ def word_hits(codex_root, prompt, limit=BRIEF_HITS):
     return lines
 
 
-def briefing(session, opening=None):
-    """The request message's second half: what every run used to read in its first turns."""
+def briefing(session, opening=None, short=False, room=None):
+    """The request message's second half: what every run used to read in its first turns. short: the shorter one the
+    user's own agent reads (README_PART, WORDS_PART, RUN_LINE and RUNS_PART, LIVE_LINE and LIVE_PART, each saying
+    where the rest is); Autopilot's own agents get the whole of each part as far as BRIEF_PART and BRIEF_LIST go.
+    room: characters the briefing may take (short, first_message): when it is longer, notes.md and lib.py are quoted
+    as far as the rest leaves room, if that makes it fit; None: no limit."""
     root = session.root
-    out = []
-    level = levelsmod.briefing(getattr(session.game, "level_info", None))
+    out, parts, seen = [], {}, {}  # (parts, seen: each part's length, each quoted file's whole length; logged below)
+    at = {}  # (each part's place in out)
+
+    def add(name, text):
+        at[name] = len(out)
+        out.append(text)
+        parts[name] = len(text)
+
+    level = levelsmod.briefing(getattr(session.game, "level_info", None), budget=BRIEF_LIST,
+                               keep=lambda stem, text: whole.kept(session.run_dir, session.run_rel, stem, text)[1])
     if level:  # (first: which level to play is the first decision)
-        out.append(level)
-    notes, lib = _read(os.path.join(root, "notes.md")), _read(os.path.join(root, "lib.py"))
-    if notes:
-        out.append(f"## notes.md (what earlier requests on this game verified)\n{notes}")
-    if lib:
-        out.append(f"## lib.py (importable as `import lib`)\n```python\n{lib}\n```")
+        add("level", level)
+    read_whole = "Read the rest of it before you rely on what it says."
+    learned = {"notes.md": ("## notes.md (what earlier requests on this game verified)", None),
+               "lib.py": ("## lib.py (importable as `import lib`)", "python")}  # (title, fence)
+
+    def quote(rel, budget=None):
+        title, fence = learned[rel]
+        return _quoted(session, rel, title, fence=fence, why=read_whole, seen=seen, budget=budget)
+
+    notes, lib = quote("notes.md"), quote("lib.py")
+    for name, part in (("notes.md", notes), ("lib.py", lib)):
+        if part:
+            add(name, part)
     if not notes and not lib:
-        out.append("## notes.md, lib.py\nNone yet: the first request on this game.")
-    runs = []
+        add("none yet", "## notes.md, lib.py\nNone yet: the first request on this game.")
+    runs, rids = [], []
     runs_dir = os.path.join(root, "runs")
     for rid in sorted(os.listdir(runs_dir)) if os.path.isdir(runs_dir) else []:
         if rid == session.run_id:
             continue
-        prompt = _read(os.path.join(runs_dir, rid, "prompt.txt"), 300)
+        prompt = _whole(os.path.join(runs_dir, rid, "prompt.txt")).strip()
         try:
             with open(os.path.join(runs_dir, rid, "report.json"), encoding="utf-8") as f:
                 rep = json.load(f)
         except (OSError, ValueError):
             rep = {}
         if prompt:
-            runs.append(f"- runs/{rid}: {prompt} -> {rep.get('outcome', 'no report')}: "
-                        f"{str(rep.get('summary', ''))[:300]}")
-    if runs:
-        out.append("## Earlier runs (each folder keeps its harness versions, traces and report)\n"
-                   + "\n".join(runs[-BRIEF_RUNS:]))
+            runs.append(f"- runs/{rid}: {prompt} -> {rep.get('outcome', 'no report')}: {rep.get('summary', '')}")
+            rids.append(rid)
+    if runs and short:  # (each run one short line; the file of the run keeps them whole)
+        lines = [_one_line(run, RUN_LINE, f"runs/{rid}/report.json") for run, rid in zip(runs, rids)]
+        add("earlier runs", _listing(session, "## Earlier runs (each folder keeps its harness versions, traces and "
+                                     "report)", lines, "earlier_runs", "earlier runs", latest=True, budget=RUNS_PART,
+                                     full=runs)[0])
+    elif runs:
+        add("earlier runs", _listing(session, "## Earlier runs (each folder keeps its harness versions, traces and "
+                                     "report)", runs, "earlier_runs", "earlier runs", latest=True)[0])
     codex_root = os.path.join(root, "codex")
     try:
         since = codex_since(session, codex_root)
@@ -1698,18 +2172,21 @@ def briefing(session, opening=None):
         session.note(f"codex changes: {e}")
         since = None
     if since and (notes or lib or runs):  # (with nothing learned yet, nothing can be out of date)
-        out.append(since)
+        add("codex since", since)
     idx = session.indexer()
+    status = None  # (the export's, when it streams in: while it runs, a word in no file may still come)
     if idx is not None:
         with session.news_lock:  # (what arrived before now is in the codex the briefing reads: not news)
             session.news_batches = len(idx.batches)
         status = idx.status()
         if "level snapshot" in status.get("working", []):
-            out.append("## The level's snapshot is being taken\n"
-                       "codex/level.txt (every actor of the running level, by kind, and where) is being written while "
-                       "you work: a tool result says when it is in. What the live game shows now is below.")
+            add("level snapshot",
+                "## The level's snapshot is being taken\n"
+                "codex/level.txt (every actor of the running level, by kind, and where) is being written while "
+                "you work: a tool result says when it is in. What the live game shows now is below.")
         if status["running"]:
-            out.append(
+            add(
+                "indexing",
                 "## The game's files are still being indexed\n"
                 f"The plugin is exporting the game's Blueprints, data and maps ({codexmod.progress(status)} "
                 f"so far; the level this run plays and what it uses first). The codex has {status['files']} "
@@ -1717,18 +2194,81 @@ def briefing(session, opening=None):
                 f"one (all of them also in {codexmod.INDEXING}/batch-N.txt), and says when the export is in. A search "
                 "that finds nothing has looked at what is indexed so far: what you need may still come. Work with "
                 "what is there; you never need to read a file again unless it changed and you rely on it.")
-    readme = _read(os.path.join(codex_root, "README.md"))
+    readme = _quoted(session, "codex/README.md", "## codex/README.md", seen=seen,
+                     budget=README_PART if short else None)
     if readme:
-        out.append(f"## codex/README.md\n{readme}")
+        add("codex/README.md", readme)
     try:
         hits = word_hits(codex_root, session.prompt) if os.path.isdir(codex_root) else None
     except Exception:
         hits = None
     if hits:
-        out.append("## Where the request's words appear in the codex (files, with how often)\n" + "\n".join(hits))
-    if opening:
-        out.append(f"## The live game now (looked at just before you started; it is paused)\n{opening}")
-    return "\n\n".join(out)
+        ranked = [line for line in hits if line.startswith("- ")]
+        text, _ = _listing(session, "## Where the request's words appear in the codex (files, with how often)",
+                           ranked, "request_words", "files have some of the request's words, the most first",
+                           budget=WORDS_PART if short else None)
+        asides = [line for line in hits if not line.startswith("- ")]
+        if status and status["running"]:
+            missing = "(not in the codex: "
+            later = f"; {codexmod.export_words(status)}, it may still come)"
+            asides = [f"(not in the codex yet: {line[len(missing):-1]}{later}" if line.startswith(missing) else line
+                      for line in asides]
+        add("request words", "\n".join([text, *asides]))
+    try:  # (the workflow for this kind of request: the package's, or this game's own: autopilot/workflows.py)
+        from .. import workflows
+        from ..cli import kind_by_words
+
+        flow = workflows.text(kind_by_words(session.prompt), root)
+        if flow:
+            add("workflow", flow)
+        told = workflows.instructions(root)  # (the user's own: workflows/all.md, the Settings' Instructions box)
+        if told:
+            add("how to play", told)
+    except Exception as e:  # noqa: BLE001 - a run never fails for its playbook
+        session.note(f"workflow: {e}")
+    if opening:  # (last: the live game's state is the part a long briefing is cut at, and it is kept whole in a file)
+        title = "## The live game now (looked at just before you started; it is paused)"
+        seen["live game"] = len(opening)
+        if short:
+            opening = _live(session, opening)
+        elif len(opening) > BRIEF_PART:  # (whole in a file of the run)
+            rel = whole.kept(session.run_dir, session.run_rel, "opening", opening)[1]
+            opening = whole.deliver(opening, BRIEF_PART, rel, what="What the live game shows",
+                                    holds="the briefing quotes")
+        add("live game", f"{title}\n{opening}")
+    text = "\n\n".join(out)
+    quoted = [rel for rel in learned if rel in parts]
+    if room is not None and len(text) > room and quoted:  # (notes.md and lib.py get what the rest leaves)
+        left = room - len(text) + sum(parts[rel] for rel in quoted)
+        small = min(quoted, key=parts.get)  # (the shorter one keeps all of it when it fits half, the other the rest)
+        share = {small: min(parts[small], left // len(quoted))}
+        share.update({rel: left - share[small] for rel in quoted if rel != small})
+        fitted = list(out)
+        for rel in (rel for rel in quoted if share[rel] < parts[rel]):
+            title, fence = learned[rel]
+            # (what the part adds beside the quote: its title and why, the code block's lines; the quote's own note is
+            # within its budget)
+            fitted[at[rel]] = quote(rel, budget=share[rel] - len(title) - len(read_whole) - 2 - (14 if fence else 0))
+        if len("\n\n".join(fitted)) <= room:  # (else it can't fit anyway: the message is read in parts, notes whole)
+            out = fitted
+            parts.update({rel: len(out[at[rel]]) for rel in quoted})
+            text = "\n\n".join(out)
+    # (sizes only, never the text: what a total budget for the briefing would be decided from)
+    session.note("briefing sizes: " + json.dumps({"total": len(text), "parts": parts, "whole": seen}))
+    return text
+
+
+def _live(session, opening):
+    """What the live game shows, for the shorter briefing: whole when it fits LIVE_PART and each line LIVE_LINE; else
+    kept whole in a file of the run, each long list or table its first items (_live_line), and, when that is still
+    longer than LIVE_PART, the lines that fit, saying from which line to read on."""
+    lines = opening.splitlines()
+    if len(opening) <= LIVE_PART and all(len(line) <= LIVE_LINE for line in lines):
+        return opening
+    rel = whole.kept(session.run_dir, session.run_rel, "opening", opening)[1]
+    text = "\n".join(_live_line(line, rel) for line in lines)  # (line for line: the file's line numbers hold)
+    return whole.deliver(text, LIVE_PART, rel, what="What the live game shows (long lists cut)",
+                         holds="the briefing quotes")
 
 
 NAMED_IN = ("notes.md", "lib.py")  # what runs wrote down, which may name codex files
@@ -1814,7 +2354,11 @@ def codex_since(session, codex_root):
             entries.append((1 if earlier else 0, path, f"- {kind}: codex/{path} (named in {names}"
                             + (f"; changed before runs/{entry['since']}, not checked since)" if earlier else ")")))
     entries.sort(key=lambda e: e[0])
-    shown = entries[:BRIEF_CHANGES]
+    # All of them; when they are more than the briefing lists, whole in a file of the run, and those that fit here
+    # (the ones named in notes.md or lib.py first). Only those listed here count as told
+    listed, shown_lines = _listing(session, "", [line for *_, line in entries], "codex_changes",
+                                   "changes to the codex since that run")
+    shown = entries[:len(shown_lines)]
     session.codex_told = {path: passages(path, texts) for _, path, _ in shown if path in pending}
     earlier = sum(1 for e in pending.values() if e["since"] != last.get("run"))
     counts = ", ".join(f"{len(diff[k])} {k}" for k in ("changed", "removed", "added") if diff[k])
@@ -1824,30 +2368,15 @@ def codex_since(session, codex_root):
     text = [head, f"{summary}. What notes.md, lib.py and earlier harnesses say about these may be out of date: check "
             "it before you rely on it. A file notes.md or lib.py names stays listed until the note or helper naming "
             f"it is edited: fix it, or, if it still holds, say so there (\"checked in runs/{session.run_id}\")."]
-    text += [line for *_, line in shown]
-    if len(entries) > BRIEF_CHANGES:
-        text.append(f"... {len(entries) - BRIEF_CHANGES} more")
-    return "\n".join(text)
+    return "\n".join(text) + listed  # (listed: the title "" and its lines, each after a newline)
 
 
 def _show(v):
+    """A probe's last value, whole (the probe's answer is delivered as every tool's)."""
     try:
-        return json.dumps(runtime.jsonable(v), indent=1)[:8000]
+        return json.dumps(runtime.jsonable(v), indent=1)
     except Exception:
-        return repr(v)[:8000]
-
-
-def _cut(text, n):
-    return text if len(text) <= n else text[: n // 2] + f"\n... ({len(text) - n} characters cut) ...\n" + text[-n // 2:]
-
-
-def _cut_lines(text, n):
-    """text's head of at most n characters, cut on a line boundary where one is near, saying what was cut."""
-    if len(text) <= n:
-        return text
-    at = text.rfind("\n", n // 2, n)
-    at = at if at > 0 else n
-    return text[:at] + f"\n... ({len(text) - at} more characters)"
+        return repr(v)
 
 
 def stage_of(text):
@@ -1869,8 +2398,8 @@ def open_session(game, project, prompt, run_id=None, say=None, client=None, time
     activity: where the run's activity events go (the plugin's link; docs/protocol.md, `activity`)."""
     from .. import sandbox as sandboxmod
 
-    session = Session(game, project, prompt, run_id or time.strftime("%Y%m%d-%H%M%S"), say=say, client=client,
-                      activity=activity)
+    session = Session(game, project, prompt, run_id or memory.new_run(codexmod.project_dir(project)), say=say,
+                      client=client, activity=activity)
     session.budget = float(timeout or default_timeout())
     # Reading and probing keep to half of the time a run has for play. The agent isn't told the run's time, so without
     # this a short run could go all on probes and end with no episode played
@@ -1883,6 +2412,10 @@ def open_session(game, project, prompt, run_id=None, say=None, client=None, time
     if steering is not None:
         session.steering = steering
     session.describer = describer
+    session.looker = looker_for(describer, client)
+    if session.looker is not None:
+        why = session.looker.available()
+        session.note("watch: " + (f"off ({why})" if why else "on: the picture is looked at while harnesses play"))
     # The run's earlier session, when one stopped before it reported and this one goes on from it (go_on): its
     # episodes keep their numbers (harnessN.py, traceN_summary.txt), and the agent is told to read them first
     marker = os.path.join(session.run_dir, GOING_ON_FILE)
@@ -1899,8 +2432,10 @@ def open_session(game, project, prompt, run_id=None, say=None, client=None, time
         session.sandbox = sandboxmod.Sandbox(game.link, client, project, prompt, session.run_id, session.root,
                                              codexmod.MEMORY, scrub=scrub,
                                              recorder=getattr(describer, "recorder", None),
-                                             level=getattr(game, "level", None), say=session.say,
-                                             activity=session.activity)
+                                             level=getattr(game, "level", None),
+                                             restart_in_place=getattr(game, "restart_in_place", False),
+                                             say=session.say,
+                                             activity=session.activity, looker=session.looker)
         session.note(f"sandbox: {session.sandbox.kind}")
         if session.episodes:  # (episodes play in its process: a new one must not take an earlier one's number)
             session.sandbox.call("go_on", timeout=30, episodes=session.episodes)
@@ -1908,15 +2443,39 @@ def open_session(game, project, prompt, run_id=None, say=None, client=None, time
     return session
 
 
+SLOW_FPS = 25  # frames a second under which the briefing calls the game slow
+
+
+def looker_for(describer, client):
+    """The run's watch.Looker (looking while harnesses play): the recording's frames (the describer's recorder's),
+    Jev (the run's client: TypeSafe takes the frames as images) and the describer's vision model as the fallback and
+    for the deaths' reviews. None when the run has no recording (no describer) or AUTOPILOT_WATCH=0."""
+    if describer is None or (os.environ.get("AUTOPILOT_WATCH") or "1").strip() == "0":
+        return None
+    from ..watch import Looker
+
+    frames = getattr(describer, "frames", None)
+    if frames is None:
+        return None
+    # (Jev's answers about pictures are off unless AUTOPILOT_WATCH_JEV=1: the vision model answers the looks)
+    jev = client if (os.environ.get("AUTOPILOT_WATCH_JEV") or "").strip() == "1" else None
+    return Looker(frames, jev=jev, route=describer.route, provider=describer.provider,
+                  usage=describer.usage, proxied=describer.proxied, log=describer.log,
+                  named=getattr(describer, "named", False))
+
+
 def start_reading(session, describer=None):
-    """The brain's own reading for the run: llm and llm_map in probes (an llm.Reader on the describer's provider, its
-    calls counted in the run's usage) and the background researcher (agents/researcher.py), told of each batch the
-    export brings (codex.Indexer). Neither when no model can be reached; the researcher only when the run has it
-    (researcher.enabled: the user's choice on the plugin's Settings page, else off in the Aura app's Autopilot)."""
+    """The brain's own reading for the run: llm and llm_map in probes (an llm.Reader on the agent's provider, which
+    the run gives the describer as agent_provider, else the describer's; its calls counted in the run's usage) and
+    the background researcher (agents/researcher.py), told of each batch the export brings (codex.Indexer). Neither
+    when no model can be reached; the researcher unless the run turns it off (researcher.enabled:
+    AUTOPILOT_RESEARCHER=0, else the run's choice, which the run gives the describer as research, else the plugin's
+    Settings page's, else on)."""
     from .. import llm
     from . import researcher
 
-    provider = getattr(describer, "provider", None) or "anthropic"
+    # (not the describer's: through Aura a text-only model's frames are described by another provider's, Google's)
+    provider = getattr(describer, "agent_provider", None) or getattr(describer, "provider", None) or "anthropic"
     reading = llm.Model(provider, agent_model=model(provider), usage=getattr(describer, "usage", None),
                         proxied=getattr(describer, "proxied", None))
     idx = session.indexer()
@@ -1928,8 +2487,8 @@ def start_reading(session, describer=None):
     if session.sandbox is not None:
         session.sandbox.reader = session.reader
     hello = getattr(getattr(session.game, "link", None), "hello", None)
-    if not researcher.enabled(hello):
-        session.note("researcher: off (the user's choice, or the Aura app's Autopilot with none)")
+    if not researcher.enabled(hello, getattr(describer, "research", None)):
+        session.note("researcher: off (the run's or the plugin's choice, or AUTOPILOT_RESEARCHER=0)")
     else:
         session.researcher = researcher.Researcher(session, reading)
         if idx is not None:
@@ -1937,30 +2496,43 @@ def start_reading(session, describer=None):
         session.note(f"researcher: on, {reading.name}")
 
 
-def first_message(session):
+def first_message(session, short=False):
     """The request message an agent starts from: the request, then the briefing (what every run would read first,
-    and what the live game shows now). Also saves the request as prompt.txt in the run's folder."""
+    and what the live game shows now). Also saves the request as prompt.txt in the run's folder. short: with the
+    shorter briefing the user's own agent reads (briefing)."""
     opening = None
     try:
         opening = session.opening()
-        session.note(f"opening: {opening[:1500]}")
+        session.note(f"opening: {opening}")
     except Exception as e:
         session.note(f"opening failed: {e}")
     with open(os.path.join(session.run_dir, "prompt.txt"), "w", encoding="utf-8") as f:
         f.write(session.prompt)
     going_on = GOING_ON.format(run=session.run_rel) + "\n\n" if getattr(session, "going_on", False) else ""
-    return PROMPT.format(prompt=session.prompt, project=session.project, run=session.run_rel,
-                         briefing=going_on + briefing(session, opening) + "\n\n" + session.looking_note())
+    if short:  # (the briefing gets what the message's other words leave of SHORT_MESSAGE)
+        looking = session.looking_note()
+        rest = len(PROMPT.format(prompt=session.prompt, project=session.project, run=session.run_rel,
+                                 briefing=going_on + "\n\n" + looking))
+        brief = briefing(session, opening, short=True, room=SHORT_MESSAGE - rest)
+    else:
+        brief = briefing(session, opening)
+        looking = session.looking_note()
+    message = PROMPT.format(prompt=session.prompt, project=session.project, run=session.run_rel,
+                            briefing=going_on + brief + "\n\n" + looking)
+    # (sizes only, never the text; the briefing's own line has its parts)
+    session.note("request message sizes: " + json.dumps({"total": len(message), "briefing": len(brief),
+                                                         "going on": len(going_on), "looking": len(looking)}))
+    return message
 
 
 def watch_steering(session):
-    """While the user's words wait to be read, end the episode running in the sandbox (the sandbox can't see them).
-    Returns an Event: set it once the agent has finished."""
+    """While a redirect waits to be read, end the episode running in the sandbox (the sandbox can't see it; a hint lets
+    the episode play on). Returns an Event: set it once the agent has finished."""
     done = threading.Event()
 
     def watch():
         while not done.is_set():
-            if session.sandbox and session.steering.pending():
+            if session.sandbox and session.steering.redirecting():
                 try:
                     session.sandbox.end_episode()
                 except Exception:
@@ -1971,17 +2543,207 @@ def watch_steering(session):
     return done
 
 
+def last_harness_index(session):
+    """(n, the indexer's status when harness n started) for the last harness played, or (None, None) when none played
+    or the export didn't stream in for it."""
+    statuses = getattr(session, "harness_index", None) or {}
+    played = [k for k in statuses if k <= session.episodes]
+    if not played:
+        return None, None
+    return max(played), statuses[max(played)]
+
+
+def index_alert(session):
+    """The result's alert when the last harness played was written while the game's files were still being indexed
+    (the files exported after it started were never read for it), else "". A harness that had the whole codex, or
+    after whose start the export brought none of the game's files (a re-export of what the codex had), says nothing:
+    the alert would show on every run."""
+    n, status = last_harness_index(session)
+    if not status or not status.get("running"):
+        return ""
+    if not exported_after(session, (getattr(session, "harness_started", None) or {}).get(n)):
+        return ""  # (nothing of the game's came after it started, e.g. a re-export that brought nothing new)
+    counted = (f"{status.get('done')} of {status['total']} exported" if status.get("total")
+               else "the export hadn't counted its files yet")
+    return (f"Harness {n}, the last one played, was written while the game's files were still being indexed "
+            f"({counted}). Files exported after that were not read for it.")
+
+
+def exported_after(session, cutoff):
+    """{kind: how many} of the game's files the export brought after time.time() cutoff (a harness's start), each file
+    once however many batches rewrote it, and none that ended as it was when the harness started (Unreal's re-export
+    writes maps.txt again after every map: one that changes nothing ends where it began). The codex's own files
+    (codex.VOLATILE: the level's snapshot, the index) are left out, as codex.codex_kinds counts them."""
+    late = {}
+    idx = session.indexer() if callable(getattr(session, "indexer", None)) else None
+    if idx is None or cutoff is None:
+        return late
+    first, last = {}, {}  # (each file's first arrival after the cutoff, and its last)
+    for batch in idx.since(0):
+        if batch.get("at", 0) > cutoff:
+            for f in batch.get("files") or []:
+                path = str(f.get("path", "")).replace("\\", "/")
+                if path in codexmod.VOLATILE or os.path.basename(path).startswith("."):
+                    continue
+                first.setdefault(path, f)
+                last[path] = f
+    for path, f in first.items():
+        if f.get("kind") != "new" and f.get("was") is not None and last[path].get("hash") == f.get("was"):
+            continue  # (back as the harness had it)
+        late[codexmod.kind_of(path)] = late.get(codexmod.kind_of(path), 0) + 1
+    return late
+
+
+# The words for the codex's kinds (codex.kind_of) in what the report says was read, in this order; others count as
+# others (the files at the codex's top, maps.txt among them, too)
+KIND_WORDS = {"blueprints": ("Blueprint", "Blueprints"), "data": ("data file", "data files"),
+              "source": ("source file", "source files"), "script": ("script", "scripts"),
+              "input": ("input file", "input files"), "config": ("config file", "config files")}
+
+
+def _count(n, one, many):
+    return f"{n} {one if n == 1 else many}"
+
+
+def _kinds_text(kinds):
+    """{kind: how many} in words: "41 Blueprints, 80 data files, 5 others"."""
+    parts = [_count(kinds[k], *KIND_WORDS[k]) for k in KIND_WORDS if kinds.get(k)]
+    others = sum(v for k, v in kinds.items() if k not in KIND_WORDS)
+    if others:
+        parts.append(_count(others, "other", "others"))
+    return ", ".join(parts)
+
+
+def read_summary(session):
+    """What the run had read for the last harness played (for the whole run when none played): how far the game's
+    files were indexed when it started; the game's files the agent read and its searches before then, and the
+    background researcher's file reads and findings (with its passes, and those that failed); and, for a harness
+    written while the export still ran, the codex's files by kind then and those exported after it started (never
+    read for it). The report's `read`: {"harness", "index", "agent", "researcher", "lines"}, with "had" and "after"
+    when the index was partial; lines: the same said for the user, one when the index was complete, else three."""
+    episodes = getattr(session, "episodes", 0) or 0
+    began = {k: t for k, t in (getattr(session, "harness_started", None) or {}).items() if k <= episodes}
+    n = max(began) if began else None
+    cutoff = began.get(n)  # (time.time() the harness started; None: the whole run)
+    since = getattr(session, "started", 0.0) or 0.0
+    status = (getattr(session, "harness_index", None) or {}).get(n) if n is not None else None
+
+    def before(t):
+        # (an event's t is rounded to 0.1 s: one sent as the harness started counts as before it)
+        return cutoff is None or (isinstance(t, (int, float)) and t <= round(cutoff - since, 1))
+
+    events = list(getattr(session, "events", None) or [])
+    agent = {"files": len({e.get("detail") for e in events if e.get("kind") == "read" and before(e.get("t"))
+                           and str(e.get("detail") or "").startswith("codex/")}),
+             "searches": sum(1 for e in events if e.get("kind") == "search" and before(e.get("t")))}
+    out = {"harness": n}
+    # With no indexer: whole only when this run got the codex (from the plugin, or the project's own files); else it is
+    # what an earlier run left (maybe stale), or there is none (a plugin without the codex ops, a failed fetch). The
+    # project's own files read after a failed fetch aren't whole either: its source, and only what an earlier export
+    # left of its Blueprints and data (engines' build_local)
+    cx = getattr(getattr(session, "game", None), "codex", None)
+    source, fetch_error = getattr(cx, "source", None), getattr(cx, "fetch_error", None)
+    whole = source is not None and not fetch_error
+    on_disk = 0
+    if status is None and n is not None and not whole and getattr(session, "root", None):
+        on_disk = sum(codexmod.codex_kinds(os.path.join(session.root, "codex")).values())
+    if status is None:
+        if n is None:
+            out["index"] = None
+        elif whole:
+            out["index"] = {"complete": True}
+        else:
+            out["index"] = {"complete": False, "files": on_disk, "fetched": False,
+                            **({"from": source} if source else {}), **({"error": fetch_error} if fetch_error else {})}
+    else:
+        out["index"] = {"complete": not status.get("running") and not status.get("error"),
+                        **{k: status.get(k) for k in ("done", "total", "files")}}
+    out["agent"] = agent
+    r = getattr(session, "researcher", None)
+    if r is None:
+        out["researcher"] = None
+    else:
+        found = [f for f in getattr(session, "findings", None) or [] if cutoff is None or f.get("at", 0) <= cutoff]
+        out["researcher"] = {"files": len({p for t, p in getattr(r, "read", None) or []
+                                           if (cutoff is None or t <= cutoff) and str(p).startswith("codex/")}),
+                             "findings": len(found), "passes": int(getattr(r, "passes", 0) or 0),
+                             "failed": int(getattr(r, "failed", 0) or 0)}
+    # The words
+    if agent["files"] or agent["searches"]:
+        by_agent = (f"{agent['files']} of the game's files and {_count(agent['searches'], 'search', 'searches')} "
+                    "by the agent")
+    else:
+        by_agent = "nothing by the agent"
+    res = out["researcher"]
+    if res is None:
+        by_researcher = "the background researcher was off"
+    else:
+        by_researcher = (f"{_count(res['files'], 'file', 'files')} and {_count(res['findings'], 'finding', 'findings')}"
+                         " by the background researcher" if res["files"] or res["findings"]
+                         else "nothing by the background researcher")
+        if res["failed"] and res["failed"] >= res["passes"]:
+            by_researcher += f" (its {_count(res['failed'], 'pass', 'passes')} failed)"
+        elif res["failed"]:
+            by_researcher += f" ({res['failed']} of {res['passes']} passes failed)"
+    if n is None:
+        out["lines"] = [f"No harness was played. Read: {by_agent}; {by_researcher}."]
+        return out
+    read_for = f"Read for it: {by_agent}; {by_researcher}."
+    head = f"Harness {n}, the last one played, was written"
+    if status is None:
+        if whole:
+            had_codex = "the game's whole codex (" + ("fetched by this run" if source == "plugin"
+                                                      else "read from the project's folder this run") + ")"
+        elif source == "project":
+            had_codex = (f"the project's own files, read from its folder ({_count(on_disk, 'file', 'files')}; this run "
+                         f"couldn't fetch the game's files from the plugin: {fetch_error}, so the Blueprints and data "
+                         "may be an earlier export's, or missing)")
+        elif on_disk:
+            why = (f"this run couldn't fetch the game's files: {fetch_error}" if fetch_error
+                   else "the plugin sent none this run")
+            had_codex = f"the codex an earlier run left ({_count(on_disk, 'file', 'files')}; {why})"
+        else:
+            had_codex = ("no codex of the game's files ("
+                         + (f"this run couldn't fetch them: {fetch_error}" if fetch_error else "the plugin sent none")
+                         + ")")
+        out["lines"] = [f"{head} with {had_codex}. {read_for}"]
+        return out
+    counted = (f"{status.get('done')} of {status['total']} exported" if status.get("total")
+               else f"{status.get('files')} files in the codex")
+    if not status.get("running"):
+        if status.get("error"):
+            out["lines"] = [f"{head} after the indexing of the game's files stopped early ({counted}). {read_for}"]
+        else:
+            out["lines"] = [f"{head} with all of the game's files indexed ({counted}). {read_for}"]
+        return out
+    # Written while the export ran: what the codex had then, and what came after it started
+    had = dict(status.get("kinds") or {})
+    out["had"] = had
+    late = exported_after(session, cutoff)
+    out["after"] = {"files": sum(late.values()), "kinds": late}
+    so_far = (f"{status.get('done')} of {status['total']} exported" if status.get("total")
+              else "the export hadn't counted its files yet")
+    codex_now = (f"{_count(sum(had.values()), 'file', 'files')} in the codex ({_kinds_text(had)})" if had
+                 else "no files in the codex yet")
+    after = (f"{_count(out['after']['files'], 'file', 'files')} ({_kinds_text(late)})" if late else "none")
+    out["lines"] = [f"{head} while the game's files were still being indexed: {so_far}, {codex_now}.", read_for,
+                    f"Exported after it started, so not read for it: {after}."]
+    return out
+
+
 def finish(session, started, stopped, last_text, **facts):
     """The request's report: what the agent reported (or, when it reported nothing, a fallback saying why), with the
     run's facts added. Saved as report.json in the run's folder. started: time.time() when the agent started;
     stopped: why the agent ended early (None when it ended by itself); last_text: the agent's last words; facts: the
-    agent's own (model, cost, turns...)."""
+    agent's own (model, cost, turns...). The run completes report.json once its recording has stopped
+    (cli.keep_in_report): `recording`, `recordings` (every player's, in a game of several), `no_recording` and the
+    final `alerts`, their paths relative to the run's folder."""
     if session.out_of_time():  # (an exploration ended by its minutes of play, not by the user)
         stopped = f"its {session.play_seconds / 60:.0f} minutes of play were up"
-    report = dict(session.report or {
+    report = report_words(session.report or {
         "outcome": ("explored" if session.out_of_time() else
                     "INCONCLUSIVE" if re.match(r"(?i)\s*verify", session.prompt) else "not_achieved"),
-        "summary": f"{NO_REPORT} ({stopped or 'the agent ended without one'}). Last words: {last_text[:500]}",
+        "summary": f"{NO_REPORT} ({stopped or 'the agent ended without one'}). Last words: {last_text}",
         "evidence": []})
     writes = runtime.jsonable(getattr(session, "sandbox_writes", None) or session.game.writes) or []
     report.update({
@@ -1996,6 +2758,9 @@ def finish(session, started, stopped, last_text, **facts):
     })
     if session.reported_at_time_up:  # (the run's own fact: an agent's words about its time aren't taken for it)
         report["time_up"] = True
+    partial = index_alert(session)
+    if partial:
+        session.alert(partial)
     if session.alerts:
         report["alerts"] = list(session.alerts)
     if session.researcher is not None:
@@ -2008,12 +2773,26 @@ def finish(session, started, stopped, last_text, **facts):
             idx.listeners.remove(session.researcher.arrived)
         # How much of the export the run had (it streamed in while the run worked), and what the researcher found
         report["indexing"] = dict(idx.status(), batches_told=session.news_batches)
+        n, status = last_harness_index(session)
+        if status:  # (what the last harness played could read)
+            report["indexing"]["last_harness"] = dict(status, n=n)
     if session.findings:
         report["background_findings"] = len(session.findings)
+    try:  # (what the last harness was written on, said for the user; never at the cost of the report)
+        report["read"] = read_summary(session)
+    except Exception as e:
+        session.note(f"couldn't say what was read: {type(e).__name__}: {e}")
     if session.reader is not None and session.reader.model.tokens:  # (llm, llm_map and the researcher, by model)
         report["reading_usage"] = session.reader.model.tokens
     with open(os.path.join(session.run_dir, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
+    # A CONFIRMED claim's harness is kept as a regression that plays again with no agent (autopilot/regress.py)
+    if str(report.get("outcome") or "").strip().upper() == "CONFIRMED":
+        from .. import regress
+
+        kept = regress.save_from_session(session, report)
+        if kept:
+            session.note(f"kept as a regression: {kept}")
     # The codex this run worked from: the next run is told what changed since. Only a run that played or reported
     # counts, so changes a run stopped (or crashed) before it worked on them are told to the next one. A named change
     # this run was told of is checked once the passages naming it were edited (or none names it any more); the rest

@@ -4,6 +4,23 @@
 #include "Engine/DeveloperSettings.h"
 #include "PlaytestSettings.generated.h"
 
+/** A Model picked in the Autopilot tab's run box, kept for this project (PlaytestAccount's FPlaytestRunPick). */
+USTRUCT()
+struct AUTOPILOTPLAYTEST_API FPlaytestRunPickSetting
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FString Agent;
+
+	UPROPERTY()
+	FString Model;
+
+	/** Autopilot's own model through Aura (a run with it asks Aura for no model). */
+	UPROPERTY()
+	bool bOwn = false;
+};
+
 /**
  * Autopilot's settings for you on this project (kept in Saved/Config, never committed with the project): where the agent
  * service is, how runs go, and whether the Autopilot tab shows the policy log.
@@ -57,6 +74,17 @@ public:
 	 */
 	UPROPERTY(config, meta = (ClampMin = "1", ClampMax = "600"))
 	int32 RunTimeLimitMinutes = 30;
+
+	/**
+	 * The Autopilot tab's Model as last picked on this project, one for runs through Aura and one for your own keys. Kept
+	 * here only (never sent to the agent service for the computer). The run box starts on it while it is offered, unless
+	 * the agent service was started with --model; empty: the agent service's choice. Set in the tab's composer.
+	 */
+	UPROPERTY(config)
+	FPlaytestRunPickSetting RunPickAura;
+
+	UPROPERTY(config)
+	FPlaytestRunPickSetting RunPickOwnKeys;
 
 	/**
 	 * How the game is meant to work: the design, the rules players are told (e.g. "the player has three lives;

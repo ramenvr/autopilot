@@ -8,17 +8,68 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 from ..kit.game import GAMEPLAY, KISMET_SYSTEM, GameError, name_of
 from ..kit.geom import Vec
-from .base import Engine, safe_rel
+from .base import Engine, app_bundle, safe_rel
 
 # The engine's folder (the one with Engine/ in it): AUTOPILOT_UNREAL, else the Epic launcher's default for UE 5.8
 UNREAL = os.environ.get("AUTOPILOT_UNREAL", r"C:\Program Files\Epic Games\UE_5.8")
 ENGINE_CMD = os.path.join(UNREAL, "Engine", "Binaries", "Win64", "UnrealEditor-Cmd.exe")
 EDITOR = os.path.join(UNREAL, "Engine", "Binaries", "Win64", "UnrealEditor.exe")
+
+
+def editor_for(project):
+    """The editor of the engine the project is set to (its .uproject's EngineAssociation: a launcher version such as
+    5.8, a source build's {GUID} as registered, or "" for the engine whose tree it sits in), else EDITOR. With
+    AUTOPILOT_UNREAL set, EDITOR."""
+    if "AUTOPILOT_UNREAL" in os.environ or not project:
+        return EDITOR
+    try:
+        import json
+
+        with open(project, encoding="utf-8-sig") as f:
+            association = str(json.load(f).get("EngineAssociation") or "")
+    except (OSError, ValueError, AttributeError):
+        return EDITOR
+    roots = []
+    if not association:  # (in an engine's tree: the folder above with Engine/ in it)
+        here = os.path.dirname(os.path.abspath(project))
+        while os.path.dirname(here) != here:
+            here = os.path.dirname(here)
+            if os.path.isdir(os.path.join(here, "Engine", "Binaries")):
+                roots.append(here)
+                break
+    elif os.name == "nt":
+        try:
+            import winreg
+
+            if association.startswith("{"):
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"SOFTWARE\Epic Games\Unreal Engine\Builds") as k:
+                    roots.append(winreg.QueryValueEx(k, association)[0])
+            else:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                    rf"SOFTWARE\EpicGames\Unreal Engine\{association}") as k:
+                    roots.append(winreg.QueryValueEx(k, "InstalledDirectory")[0])
+        except OSError:
+            pass
+        roots.append(os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Epic Games",
+                                  f"UE_{association}"))
+    else:
+        roots.append(os.path.join("/Users/Shared/Epic Games", f"UE_{association}"))
+    for root in roots:
+        for exe in (os.path.join(root, "Engine", "Binaries", "Win64", "UnrealEditor.exe"),
+                    os.path.join(root, "Engine", "Binaries", "Mac", "UnrealEditor.app", "Contents", "MacOS",
+                                 "UnrealEditor"),
+                    os.path.join(root, "Engine", "Binaries", "Linux", "UnrealEditor")):
+            if os.path.isfile(exe):
+                return exe
+    return EDITOR
 SOURCE_EXT = (".h", ".hpp", ".cpp", ".inl", ".cs")
+SCRIPT_EXT = ".as"  # AngelScript (the Hazelight engine fork): Script/ beside Source/
+ANGELSCRIPT_MODULE = "Angelscript"  # its script classes are in /Script/Angelscript
 EXPORT_PREFIX = "Saved/AutopilotCodex/"
 
 
@@ -102,7 +153,9 @@ class Unreal(Engine):
 
     def resolve_class(self, game, name):
         """A class path from a name: a path as is; a Blueprint's name (BP_Door) from the codex; a C++ class name
-        (Door, ADoor) in the project's modules or the engine."""
+        (Door, ADoor) in the project's modules or the engine; an AngelScript class name (Door, ADoor) in
+        /Script/Angelscript; else the class of an actor in the level now whose class has that name (a class from
+        another plugin, a Blueprint the codex doesn't have)."""
         if name.startswith("/"):
             return name
         if name in game._classes:
@@ -110,9 +163,11 @@ class Unreal(Engine):
         candidates = []
         if game.codex:
             candidates += game.codex.class_paths(name)
+        # (Unreal drops a C++ class's A or U before a capital; AngelScript does the same with a script class's)
         bare = name[1:] if len(name) > 1 and name[0] in "AU" and name[1].isupper() else name
-        for module in (game.codex.modules() if game.codex else []) + ["Engine"]:
+        for module in (game.codex.modules() if game.codex else []) + [ANGELSCRIPT_MODULE, "Engine"]:
             candidates += [f"/Script/{module}.{bare}"]
+        candidates = list(dict.fromkeys(candidates))
         for c in candidates:
             # A class that exists (loaded) describes; one not loaded yet counts once the level has actors of it
             try:
@@ -126,7 +181,12 @@ class Unreal(Engine):
                     continue
             game._classes[name] = c
             return c
-        raise GameError(f"no class named {name} (tried {', '.join(candidates) or 'nothing'})")
+        c = live_class(game, {name, bare})
+        if c:
+            game._classes[name] = c
+            return c
+        raise GameError(f"no class named {name} (tried {', '.join(candidates)}, and the classes of the level's "
+                        "actors)")
 
     def actors(self, game, cls):
         r = game.call(GAMEPLAY, "GetAllActorsOfClass", WorldContextObject=game.world,
@@ -160,7 +220,14 @@ class Unreal(Engine):
     def rot(self, game, actor):
         return game.ret(actor, "K2_GetActorRotation")
 
-    def bounds(self, game, actor):
+    def bounds(self, game, actor, visual=False):
+        # Its colliding components' box: a big mesh's drawn box (or an effect's, a sky's) can be many times what is
+        # solid of it. An actor with nothing colliding answers an empty box (zero extent): then the drawn one
+        if not visual:
+            r = game.call(actor, "GetActorBounds", bOnlyCollidingComponents=True)
+            ext = Vec.of(r.get("BoxExtent"))
+            if ext is not None and (ext.x or ext.y or ext.z):
+                return Vec.of(r.get("Origin")), ext
         r = game.call(actor, "GetActorBounds", bOnlyCollidingComponents=False)
         return Vec.of(r.get("Origin")), Vec.of(r.get("BoxExtent"))
 
@@ -215,17 +282,66 @@ class Unreal(Engine):
                 continue
         return out
 
+    # -- host and client (the plugin's `counterpart` and `read_worlds`, its features "worlds") ----------------
+
+    def counterpart(self, game, path, to):
+        if "worlds" not in game.features:
+            raise GameError("game.counterpart: this game's Autopilot plugin can't find an actor in another world (its "
+                            "features don't include 'worlds'): update the plugin")
+        r = game.request("counterpart", {"path": path, "to": to}) or {}
+        return r["path"] if r.get("path") and r.get("how") != "none" else None
+
+    def read_worlds(self, game, path, fields, worlds):
+        """One `read_worlds` request: the plugin finds the actor's copy in each world and reads them all in the same
+        game-thread call (frame: GFrameCounter). Without the op: Game._read_each_world."""
+        if "worlds" not in game.features:
+            return game._read_each_world(path, fields, worlds)
+        args = {"path": path, "fields": list(fields)}
+        if worlds is not None:
+            args["worlds"] = list(worlds)
+        r = game.request("read_worlds", args) or {}
+        by = {}
+        for w in r.get("worlds") or []:
+            key = "server" if w.get("world") == "server" else int(w.get("world"))
+            if w.get("error"):  # (no copy in that world, or a field it hasn't: the plugin's words)
+                by[key] = GameError(w["error"])
+                continue
+            entry = {k: v for k, v in w.items() if k != "world"}
+            values = dict(entry.get("values") or {})
+            for k in ("location", "velocity"):
+                if isinstance(values.get(k), dict):
+                    values[k] = Vec.of(values[k])
+            entry["values"] = values
+            by[key] = entry
+        return {"frame": r.get("frame"), "same_frame": True, "by_world": by}
+
     # -- a headless game ---------------------------------------------------------------------------------
 
-    def launch_command(self, project, url, log, map=None, exe=None):
+    def launch_command(self, project, url, log, map=None, exe=None, headless=True):
         """The editor's executable as a game, without rendering (-game -nullrhi); or a packaged build of the game
         (exe: <Game>.exe, a Development build with the plugin), which needs neither the project nor -game. Both read
-        the -Playtest* arguments."""
-        playtest = ["-nullrhi", "-unattended", "-nosplash", "-log", "-Playtest=goal", "-PlaytestGoal=autopilot",
-                    f"-PlaytestUrl={url}", f"-abslog={log}"]
+        the -Playtest* arguments. headless=False: rendered, in a window."""
+        playtest = (["-nullrhi"] if headless else ["-windowed"]) + [
+            "-unattended", "-nosplash", "-log", "-Playtest=goal", "-PlaytestGoal=autopilot", f"-PlaytestUrl={url}",
+            f"-abslog={log}"]
         if exe and is_packaged(exe):
             return [exe] + ([map] if map else []) + playtest
-        return [exe or EDITOR, project] + ([map] if map else []) + ["-game"] + playtest
+        return [exe or editor_for(project), project] + ([map] if map else []) + ["-game"] + playtest
+
+    def is_build(self, exe):
+        """A packaged game: <Game>.exe (or Game.sh) beside the staged Engine/ and <Game>/ folders, the program under
+        <Game>/Binaries/<platform>/ in that layout, or a macOS Game.app holding Contents/UE. Not the editor."""
+        if not exe or not os.path.isfile(exe) or not is_packaged(exe):
+            return False
+        app = app_bundle(exe)
+        if app:
+            return os.path.isdir(os.path.join(app, "Contents", "UE"))
+        stem = os.path.splitext(os.path.basename(exe))[0].split("-")[0]  # (Game-Win64-Shipping.exe: Game)
+        here = os.path.dirname(os.path.abspath(exe))
+        for base in (here, os.path.dirname(os.path.dirname(os.path.dirname(here)))):
+            if os.path.isdir(os.path.join(base, "Engine")) and os.path.isdir(os.path.join(base, stem)):
+                return True
+        return False
 
 
 # -- the codex (functions: autopilot.codex keeps their old names) ---------------------------------------------
@@ -238,6 +354,39 @@ def owner_actor(path):
     if not sep or len(parts) < 2 or not all(parts[:2]):
         return None
     return f"{head}:{parts[0]}.{parts[1]}"
+
+
+def live_class(game, names):
+    """The class path of an actor in the level now whose class is named one of `names` (any case; a Blueprint's with
+    or without its _C), or None. An actor is named after its class (Door_3, BP_Door_C_2): the actors with one of the
+    names in theirs are asked first, each; then one actor of each other kind of name."""
+    want = {n.lower() for n in names}
+    want |= {n + "_c" for n in want}
+    keys = {n[:-2] if n.endswith("_c") else n for n in want}
+    try:
+        actors = game.all_actors()
+    except GameError:
+        return None
+    likely, kinds = [], {}
+    for a in actors:
+        n = name_of(a).lower()
+        if any(k in n for k in keys):
+            likely.append(a)
+        else:
+            kinds.setdefault(re.sub(r"(_c)?(_\d+)*$", "", n), a)
+    def class_of(a):
+        try:
+            return game.ret(GAMEPLAY, "GetObjectClass", Object=a)
+        except GameError:
+            return None
+
+    # (one by one when already one of game.batch's reads: a batch inside one could wait on itself)
+    nested = threading.current_thread().name.startswith("game")
+    for group in (likely, list(kinds.values())):
+        for c in (map(class_of, group) if nested else game.map(class_of, group)):
+            if isinstance(c, str) and c.rsplit(".", 1)[-1].lower() in want:
+                return c
+    return None
 
 
 def is_packaged(exe):
@@ -303,17 +452,18 @@ def _run_commandlet(uproject, out, log, timeout):
 
 
 def copy_source(uproject, codex_root):
-    """Source/ and Config/*.ini of a project into the codex."""
+    """Source/, Script/ (AngelScript) and Config/*.ini of a project into the codex."""
     proj = os.path.dirname(os.path.abspath(uproject))
     n = 0
-    src = os.path.join(proj, "Source")
-    if os.path.isdir(src):
-        for f in glob.glob(os.path.join(src, "**", "*"), recursive=True):
-            if f.endswith(SOURCE_EXT) and os.path.isfile(f):
-                dst = os.path.join(codex_root, "source", os.path.relpath(f, src))
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copyfile(f, dst)
-                n += 1
+    for folder, into, ext in (("Source", "source", SOURCE_EXT), ("Script", "script", SCRIPT_EXT)):
+        src = os.path.join(proj, folder)
+        if os.path.isdir(src):
+            for f in glob.glob(os.path.join(src, "**", "*"), recursive=True):
+                if f.lower().endswith(ext) and os.path.isfile(f):
+                    dst = os.path.join(codex_root, into, os.path.relpath(f, src))
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copyfile(f, dst)
+                    n += 1
     cfg = os.path.join(proj, "Config")
     for f in glob.glob(os.path.join(cfg, "*.ini")):
         dst = os.path.join(codex_root, "config", os.path.basename(f))
@@ -350,6 +500,7 @@ def write_index(codex_root, project):
         m = re.search(rf"^{k}=(.*)$", ini.get("DefaultEngine.ini", ""), re.M)
         if m:
             keys.append(f"- {k} = {m.group(1).strip()}")
+    scripts = count(f"script/**/*{SCRIPT_EXT}")
     lines = [
         f"# Codex of {project}",
         "",
@@ -358,6 +509,7 @@ def write_index(codex_root, project):
         "| where | what | count |",
         "|---|---|---|",
         f"| source/ | C++ source (Source/) | {count('source/**/*.*')} |",
+        *([f"| script/ | AngelScript source (Script/) | {scripts} |"] if scripts else []),
         f"| blueprints/ | Blueprints as pseudo-code: variables, components, defaults, graphs | "
         f"{count('blueprints/**/*.txt')} |",
         f"| input/ | Enhanced Input actions and mapping contexts (key -> action) | {count('input/**/*.txt')} |",
@@ -389,6 +541,8 @@ def codex_path(rel):
         return None
     if rel.startswith("Source/"):
         return "source/" + rel[len("Source/"):]
+    if rel.startswith("Script/") and rel.lower().endswith(SCRIPT_EXT):
+        return "script/" + rel[len("Script/"):]
     if rel.startswith("Config/") and len(parts) == 2 and rel.endswith(".ini"):
         return "config/" + parts[1]
     if rel.startswith(EXPORT_PREFIX) and len(parts) > 2:

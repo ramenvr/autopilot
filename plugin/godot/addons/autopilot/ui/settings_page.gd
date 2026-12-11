@@ -4,9 +4,10 @@
 ## line; Add credits, Rerun setup, Sign out, Sign in again), the
 ## project's runs ("This project · N runs", what Aura billed for them, and each run: its time, prompt and bill), the
 ## Data sharing choice (preferences.json share_data), the Research agent choice (preferences.json research_agent),
-## the runs' Design brief and Show Policy Log (the dock's settings, also in the Editor Settings), Claude Code and Codex
-## (running Autopilot from the user's own coding agent: the commands that set it up, to copy) and, last, Remove
-## Autopilot (from this computer, confirmed in place). The data comes from the dock (show_data()); the numbers from
+## the Bug detectors switch (the project's, kept by the agent service: its memory_state says it), the runs' Design
+## brief and Show Policy Log (the dock's settings, also in the Editor Settings), Claude Code and Codex (running
+## Autopilot from the user's own coding agent: the commands that set it up, to copy) and, last, Remove Autopilot (from
+## this computer, confirmed in place). The data comes from the dock (show_data()); the numbers from
 ## ui/usage.gd.
 @tool
 extends VBoxContainer
@@ -14,6 +15,8 @@ extends VBoxContainer
 signal back
 signal share_toggled(on: bool)
 signal research_toggled(on: bool)
+## The Bug detectors switch flipped (the dock tells the agent service; it shows the new value at once)
+signal detectors_toggled(on: bool)
 ## The Account plate's buttons: "setup" (Rerun setup: the first-run setup from its first step), "sign_out" (confirmed),
 ## "sign_in", "cancel_sign_in", and on the agent service's line "install", "open_log"
 signal account_action(action: String)
@@ -23,6 +26,10 @@ signal remove_asked(keep_memory: bool)
 signal brief_changed(text: String)
 ## Show Policy Log switched
 signal policy_log_toggled(on: bool)
+## The Instructions for Autopilot box left with new words (the dock sends them to the agent service, which saves them)
+signal instructions_changed(text: String)
+## The Instructions for Autopilot box's words changed as typed (kept by the bridge as a draft until saved)
+signal instructions_typed(text: String)
 
 const HT = preload("autopilot_theme.gd")
 const W = preload("widgets.gd")
@@ -56,8 +63,30 @@ const RESEARCH := ("Enabling the research agent allows Autopilot to achieve more
 	+ "but at a higher cost.")
 const RESEARCH_ON := "Research agent on"  # (the switch's words, as it stands)
 const RESEARCH_OFF := "Research agent off"
-## The setting plates' spacing (Sharing, Research agent, Claude Code & Codex): title to subtitle, subtitle to its control,
-## between the command rows
+## The Bug detectors plate: the game's detectors during this project's runs (kept by the agent service, in the project's
+## detectors.json; its memory_state's "detectors" says how it is)
+const DETECTORS_TITLE := "Bug detectors"
+const DETECTORS := ("During gameplay, Autopilot watches for potential bugs and reports them. You can enable/disable this "
+	+ "per-project.")
+const DETECTORS_ON := "Bug detectors on"  # (the switch's words, as it stands)
+const DETECTORS_OFF := "Bug detectors off"
+const DETECTORS_AWAY := "Connect to the agent service to turn the bug detectors on or off"  # (its tooltip, not connected)
+## Connected to an agent service older than this plugin, which can't turn them off (its welcome's features without
+## "detectors"): the line under the switch, its tooltip and the status line when flipped (the same words in every plugin)
+const DETECTORS_OLDER := "The agent service in use is older than this plugin and can't turn them off."
+## Instructions for Autopilot: the project's workflows/all.md, kept by the agent service (an `instructions` frame)
+const INSTRUCTIONS_TITLE := "Instructions for Autopilot"
+const INSTRUCTIONS_TEXT := ("How to play this game: pitfalls to avoid, the steps needed to do basic things. Autopilot's "
+	+ "agent runs (verify, goal, explore) follow them; play, run and regress don't. Autopilot never edits them. Kept "
+	+ "for this project by the agent service (its workflows/all.md); saved when you leave the box.")
+## (under the box: an agent service older than this plugin, which can't read or save them; the same words in every plugin)
+## (under the box: not connected; and typed, not saved yet; the same words in every plugin)
+const INSTRUCTIONS_AWAY := "Connect to the agent service to edit these instructions."
+const INSTRUCTIONS_UNSAVED := "Not saved yet: leave the box to save."
+const INSTRUCTIONS_OLDER := ("Update Autopilot to edit these instructions here: the agent service in use is older than "
+	+ "this plugin.")
+## The setting plates' spacing (Sharing, Research agent, Bug detectors, Claude Code & Codex): title to subtitle,
+## subtitle to its control, between the command rows
 const TITLE_GAP := 6.0
 const CONTROL_GAP := 10.0
 const ROW_GAP := 6.0
@@ -72,9 +101,19 @@ var confirming_sign_out := false
 var confirming_removal := false
 var delete_memory := false  # (the removal's Delete Autopilot's memories box, unticked whenever it asks)
 var _busy := false  # a run is going: the buttons that change the account are disabled
+var instructions_box: TextEdit = null  # the Instructions for Autopilot box (for the checks)
+var _instructions_count: Label = null
+var _instructions_line: Label = null  # where they are saved, why not, or to update Autopilot
+var _setting_instructions := false  # (the box's text set here, not typed: no instructions_typed)
+## What the box shows (the dock's bridge.instructions_view(): text, path, limit, message, live, older, connected,
+## draft)
+var _instructions := {"known": false, "text": "", "path": "", "limit": 8000, "message": "", "live": false,
+	"older": false, "connected": false, "draft": null}
 var _last := []  # show_data's arguments (built again when Sign out asks to confirm)
 var brief_box: TextEdit = null  # the Design brief's box (for the checks)
 var policy_switch: CheckBox = null  # Show Policy Log's switch
+var detectors_switch: CheckBox = null  # the Bug detectors switch
+var detectors_older: Label = null  # the line under it, shown with an agent service that can't turn them off
 ## What Copy does with a command (the clipboard; checks put a stand-in here: a headless Godot has no clipboard)
 var copy_text := func(text: String) -> void: DisplayServer.clipboard_set(text)
 
@@ -138,9 +177,13 @@ func _plate(row := false, sep := 10.0, border := HT.RULE, margins := Vector4(14,
 ## The page's plates, built again. entries: the runs with usage or a bill ({"id", "started_unix", "kind", "prompt",
 ## "verdict", "usage", "bill"}, oldest first, listed newest first); share:
 ## preferences.json's share_data; note: a line under the sharing choice ("" for none); account: the Account plate
-## (account_view()); research: what the Research agent switch shows (research_shown()).
-func show_data(entries: Array, share: bool, note := "", account := {}, runs := {}, research := true) -> void:
-	_last = [entries, share, note, account, runs, research]
+## (account_view()); research: what the Research agent switch shows (research_shown()); detectors: what the Bug
+## detectors switch shows (the agent service's last memory_state, or the user's flip since), detectors_live: whether it
+## can be flipped (connected to an agent service that takes it: it keeps the setting), detectors_older: connected to an
+## agent service older than this plugin, which can't turn them off (the switch on and disabled, a line saying why).
+func show_data(entries: Array, share: bool, note := "", account := {}, runs := {}, research := true, detectors := true,
+		detectors_live := false, detectors_older := false) -> void:
+	_last = [entries, share, note, account, runs, research, detectors, detectors_live, detectors_older]
 	_busy = account.get("busy", false) == true
 	for c in _scroll.get_children():
 		_scroll.remove_child(c)
@@ -155,8 +198,10 @@ func show_data(entries: Array, share: bool, note := "", account := {}, runs := {
 	_v.add_child(_runs_list(entries))
 	_v.add_child(_sharing_card(share, note))
 	_v.add_child(_research_card(research))
+	_v.add_child(_detectors_card(detectors, detectors_live, detectors_older))
 	if not runs.is_empty():
 		_v.add_child(_brief_card(str(runs.get("design_brief", ""))))
+		_v.add_child(_instructions_card())
 		_v.add_child(_policy_card(runs.get("show_policy_log", true) == true))
 	_v.add_child(_assistants_card())
 	_v.add_child(_remove_card())
@@ -195,8 +240,49 @@ func _research_card(research: bool) -> PanelContainer:
 	return _setting_card(RESEARCH_TITLE, RESEARCH, box)
 
 
+## Bug detectors: the switch (the agent service's memory_state "detectors", on when it doesn't say) with "Bug detectors
+## on/off" to its right, as the sharing switch is; flipping it tells the agent service (it keeps the setting for the
+## project), so not connected it is disabled, showing the last known value, and its tooltip says why. Connected to an
+## agent service older than this plugin, which can't turn them off: disabled and on (it runs them), a line under it and
+## its tooltip saying why.
+func _detectors_card(on: bool, live: bool, older := false) -> PanelContainer:
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", HT.px(ROW_GAP))
+	detectors_switch = _switch(on, DETECTORS_TITLE, DETECTORS_ON, DETECTORS_OFF, detectors_toggled)
+	box.add_child(detectors_switch)
+	detectors_older = _label(DETECTORS_OLDER, "AutopilotSmall")
+	box.add_child(detectors_older)
+	_detectors_live(live, older)
+	return _setting_card(DETECTORS_TITLE, DETECTORS, box)
+
+
+## The Bug detectors switch as the agent service says now (a memory_state came, or the connection changed), set in place:
+## nothing on the page is built again (the Design brief keeps its caret) and nothing is emitted.
+func show_detectors(on: bool, live: bool, older := false) -> void:
+	if _last.size() == 9:
+		_last[6] = on
+		_last[7] = live
+		_last[8] = older
+	if detectors_switch == null or not is_instance_valid(detectors_switch):
+		return
+	detectors_switch.set_pressed_no_signal(on)
+	detectors_switch.text = DETECTORS_ON if on else DETECTORS_OFF
+	_detectors_live(live, older)
+
+
+## The Bug detectors switch enabled (connected to an agent service that takes it) or not: disabled, its tooltip saying
+## why (still showing it, as Sign out); with an older agent service the line under it says why too.
+func _detectors_live(live: bool, older := false) -> void:
+	detectors_switch.disabled = not live
+	detectors_switch.tooltip_text = DETECTORS_TITLE if live else (DETECTORS_OLDER if older else DETECTORS_AWAY)
+	detectors_switch.mouse_filter = Control.MOUSE_FILTER_STOP if live else Control.MOUSE_FILTER_PASS
+	if detectors_older != null and is_instance_valid(detectors_older):
+		detectors_older.visible = older
+
+
 ## A setting's switch: its words to its right, 8 px away (on_words or off_words as it stands: pressing them flips it
-## too), its tooltip the plate's title; flipping it emits the signal given (share_toggled, research_toggled).
+## too), its tooltip the plate's title; flipping it emits the signal given (share_toggled, research_toggled,
+## detectors_toggled).
 func _switch(on: bool, title: String, on_words: String, off_words: String, emits: Signal) -> CheckBox:
 	var b := CheckBox.new()
 	b.theme_type_variation = "AutopilotSwitch"
@@ -222,6 +308,84 @@ func _brief_card(text: String) -> PanelContainer:
 	box.text_changed.connect(func() -> void: brief_changed.emit(box.text))
 	brief_box = box
 	return _setting_card(BRIEF_TITLE, BRIEF_TEXT, box)
+
+
+## Instructions for Autopilot: the box (the agent service's text, or what was typed and not saved yet; saved when left:
+## instructions_changed), its count, and a line under it: to update Autopilot (an older agent service), to connect, why
+## the last save was refused (the typed words stay in the box), not saved yet, or where they are saved. Not editable
+## until read, nor while it can't be saved.
+func _instructions_card() -> PanelContainer:
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", HT.px(6))
+	var box := TextEdit.new()
+	box.text = _shown_instructions()
+	box.placeholder_text = "Optional"
+	box.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	box.custom_minimum_size = Vector2(0, HT.px(120))
+	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.text_changed.connect(func() -> void:
+		if not _setting_instructions and box.editable:
+			instructions_typed.emit(box.text)
+		_instructions_counted())
+	box.focus_exited.connect(func() -> void:
+		if box.editable:
+			instructions_changed.emit(box.text))
+	col.add_child(box)
+	instructions_box = box
+	_instructions_count = _label("", "AutopilotSmall")
+	col.add_child(_instructions_count)
+	_instructions_line = _label("", "AutopilotSmall")
+	col.add_child(_instructions_line)
+	_instructions_live()
+	return _setting_card(INSTRUCTIONS_TITLE, INSTRUCTIONS_TEXT, col)
+
+
+## The Instructions for Autopilot as the agent service says now (an instructions frame came, or the connection changed),
+## set in place: nothing on the page is built again, and the box's words stay while it has the caret.
+func show_instructions(state: Dictionary) -> void:
+	_instructions = state.duplicate()
+	if instructions_box == null or not is_instance_valid(instructions_box):
+		return
+	if not instructions_box.has_focus() and instructions_box.text != _shown_instructions():
+		_setting_instructions = true
+		instructions_box.text = _shown_instructions()
+		_setting_instructions = false
+	_instructions_live()
+
+
+## What the box shows: the draft (typed, not saved yet), else the agent service's text.
+func _shown_instructions() -> String:
+	var draft = _instructions.get("draft")
+	return str(draft) if draft != null else str(_instructions.get("text", ""))
+
+
+func _instructions_live() -> void:
+	var live: bool = _instructions.get("live", false) == true and _instructions.get("known", false) == true
+	instructions_box.editable = live
+	_instructions_counted()
+	var message := str(_instructions.get("message", ""))
+	var path := str(_instructions.get("path", ""))
+	var line := ""
+	if _instructions.get("older", false) == true:
+		line = INSTRUCTIONS_OLDER
+	elif _instructions.get("connected", false) != true:
+		line = INSTRUCTIONS_AWAY
+	elif message != "":
+		line = "Not saved: " + message
+	elif _instructions.get("draft") != null:
+		line = INSTRUCTIONS_UNSAVED
+	elif path != "":
+		line = "Saved in " + path
+	_instructions_line.text = line
+	_instructions_line.visible = line != ""
+
+
+## "n / 8,000 characters" (characters as the agent service counts them: a Godot String's length)
+func _instructions_counted() -> void:
+	if _instructions_count == null or not is_instance_valid(_instructions_count):
+		return
+	_instructions_count.text = "%s / %s characters" % [Usage.thousands(instructions_box.text.length()),
+		Usage.thousands(int(_instructions.get("limit", 8000)))]
 
 
 ## Show Policy Log: a switch, its words beside it.
@@ -450,12 +614,12 @@ static func account_view(frame: Dictionary, access, with_aura: bool, service_lin
 
 
 ## What the Research agent switch shows: choice (preferences.json research_agent: a boolean once the user flipped it,
-## null before) when made; otherwise what the agent service does then: off through the Aura app's agent service (with_aura:
-## Use with Aura), on with this plugin's own (signed in to Aura or on the user's own keys alike).
-static func research_shown(choice, with_aura: bool) -> bool:
+## null before) when made; otherwise what the agent service does then: on, through the Aura app's agent service (Use
+## with Aura) and this plugin's own (signed in to Aura or on the user's own keys) alike.
+static func research_shown(choice) -> bool:
 	if typeof(choice) == TYPE_BOOL:
 		return choice
-	return not with_aura
+	return true
 
 
 ## The Account plate's tag for the kind: [text, tag kind].
@@ -695,5 +859,5 @@ func _dim(text: String) -> Label:
 
 
 func _rebuild() -> void:
-	if _last.size() == 6:
-		show_data(_last[0], _last[1], _last[2], _last[3], _last[4], _last[5])
+	if _last.size() == 9:
+		show_data(_last[0], _last[1], _last[2], _last[3], _last[4], _last[5], _last[6], _last[7], _last[8])

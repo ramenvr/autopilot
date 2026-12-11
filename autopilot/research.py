@@ -262,9 +262,9 @@ def cell(value, key=None):
 
 
 def grep(pattern, where="", root=None, limit=50):
-    """Lines matching a regex across the codex (or its subfolder `where`: "blueprints", "data", "source"), as
-    "path:line: text" (paths from the codex's top, text cut to 200 characters), up to `limit`; the last line says when
-    there were more. Case-sensitive unless the pattern says (?i)."""
+    """Lines matching a regex across the codex (or its subfolder `where`: "blueprints", "data", "source", "script"),
+    as "path:line: text" (paths from the codex's top, lines whole), up to `limit`; the last line says when there
+    were more. Case-sensitive unless the pattern says (?i)."""
     root = _root(root)
     base = os.path.join(root, where) if where else root
     if not os.path.isdir(base):
@@ -284,7 +284,7 @@ def grep(pattern, where="", root=None, limit=50):
                 for i, line in enumerate(f, 1):
                     if rx.search(line):
                         if len(out) < limit:
-                            out.append(f"{_rel(path, root)}:{i}: {line.rstrip()[:200]}")
+                            out.append(f"{_rel(path, root)}:{i}: {line.rstrip()}")
                         else:
                             more += 1
         except OSError:
@@ -337,8 +337,8 @@ def teleport(game, to, actor=None, why="research"):
     """Move the player's pawn (or `actor`) to `to`: a Vec/point, an actor path (then 150 units short of it, on the side
     facing it, facing it) or a dict ({"near": path, "distance": 300}, or a point as {"X","Y","Z"}). A direct change to
     the game, not play: for setting up a measurement in a probe (reported with `why`, like game.set). Unreal:
-    K2_TeleportTo; Unity: the Transform's position; Godot: global_position. Returns {"actor", "asked", "at", "landed":
-    whether it is within 100 of where it was asked, "note"?}."""
+    K2_TeleportTo; Unity: the Transform's position; Godot: global_position; Roblox: the pivot (PivotTo). Returns
+    {"actor", "asked", "at", "landed": whether it is within 100 of where it was asked, "note"?}."""
     actor = actor or game.pawn
     if not actor:
         raise GameError("teleport: no player pawn now (dead? a menu?): give actor=")
@@ -368,6 +368,9 @@ def teleport(game, to, actor=None, why="research"):
         elif name == "godot":
             game.set(actor, "global_position", game.to_native(point), why=why)
         elif name == "love":
+            game.set(actor, "position", game.to_native(point), why=why)
+        elif name == "roblox":
+            # (a model's or part's pivot, as PivotTo moves it: the character's feet stay as far below its root)
             game.set(actor, "position", game.to_native(point), why=why)
         else:
             raise GameError(f"teleport: no way to move an actor in a {name or 'unknown'} game yet")

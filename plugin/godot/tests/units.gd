@@ -14,6 +14,7 @@ const SettingsPage = preload("res://addons/autopilot/ui/settings_page.gd")
 const Model = preload("res://addons/autopilot/ui/model.gd")
 const W = preload("res://addons/autopilot/ui/widgets.gd")
 const HT = preload("res://addons/autopilot/ui/autopilot_theme.gd")
+const Detectors = preload("res://addons/autopilot/lib/detectors.gd")
 
 var failed := 0
 var passed := 0
@@ -49,8 +50,40 @@ func _init() -> void:
 	alerts_tests(dir)
 	history_tests(dir)
 	look_tests()
+	mute_tests()
+	run_choice_tests()
 	print("\n%d/%d checks passed" % [passed, passed + failed])
 	quit(0 if failed == 0 else 1)
+
+
+## The detectors' mute (configure's list of detector names and signatures): a muted finding is never sent, nor counted;
+## the list is replaced whole each time, so an emptied one reports it again.
+func mute_tests() -> void:
+	var sent := []
+	var emit := func(e): sent.append(e)
+	var host := Node.new()
+	var d = Detectors.new(host, null, null)
+	d.configure({"mute": ["hitch", " out_of_world:Gate ", 3, ""]})
+	d._finding(emit, 1.0, {"detector": "hitch", "severity": "warning", "summary": "A frame took 1 s", "signature": "hitch"})
+	d._finding(emit, 1.0, {"detector": "out_of_world", "severity": "warning", "summary": "Gate fell", "signature": "out_of_world:Gate"})
+	d._finding(emit, 1.0, {"detector": "out_of_world", "severity": "warning", "summary": "Crate fell", "signature": "out_of_world:Crate"})
+	check("mute: a muted detector's and a muted signature's findings aren't sent, another's is",
+		sent.size() == 1 and sent[0].finding.signature == "out_of_world:Crate" and not d.counts.has("hitch"), sent)
+	d.configure({"hitch_seconds": 2.0})
+	d._finding(emit, 2.0, {"detector": "hitch", "severity": "warning", "summary": "A frame took 2 s", "signature": "hitch"})
+	check("mute: settings without a mute list keep it", sent.size() == 1, sent)
+	d.configure({"mute": []})
+	d._finding(emit, 3.0, {"detector": "hitch", "severity": "warning", "summary": "A frame took 3 s", "signature": "hitch"})
+	check("mute: an emptied list reports it again", sent.size() == 2 and sent[1].finding.signature == "hitch", sent)
+	d.configure({"mute": ["teleport:Player"]})
+	d._finding(emit, 4.0, {"detector": "teleport", "severity": "info", "summary": "Player moved right after R",
+		"signature": "teleport:Player after R"})
+	d._finding(emit, 4.0, {"detector": "teleport", "severity": "info", "summary": "Enemy moved right after R",
+		"signature": "teleport:Enemy after R"})
+	check("mute: a muted kind's teleport right after the agent's key is muted too, another kind's isn't",
+		sent.size() == 3 and sent[2].finding.signature == "teleport:Enemy after R", sent)
+	d.shutdown()
+	host.free()
 
 
 ## A finished run as the dock keeps it (ui/model.gd Run): started at unix, its result, feed and findings.
@@ -622,11 +655,10 @@ func prefs_tests(dir: String) -> void:
 	check("not chosen: the command line still chooses", _choice(Prefs.research_for_run("")) == "none"
 		and _choice(Prefs.research_for_run("0")) == "off" and _choice(Prefs.research_for_run("1")) == "on"
 		and _choice(Prefs.research_for_run("maybe")) == "none")
-	# what the Settings page's switch shows: the choice, else off through the Aura app (Use with Aura), on otherwise
-	check("research switch shows: not chosen, Use with Aura on: off", not SettingsPage.research_shown(null, true))
-	check("research switch shows: not chosen, Use with Aura off: on", SettingsPage.research_shown(null, false))
-	check("research switch shows: the choice beats Use with Aura", SettingsPage.research_shown(true, true)
-		and not SettingsPage.research_shown(false, false))
+	# what the Settings page's switch shows: the choice, else on (the agent service's default, through the Aura app too)
+	check("research switch shows: not chosen: on", SettingsPage.research_shown(null))
+	check("research switch shows: not a boolean is not chosen: on", SettingsPage.research_shown("no"))
+	check("research switch shows: the choice", SettingsPage.research_shown(true) and not SettingsPage.research_shown(false))
 	check("merged: null removes a key", not Prefs.merged({"access": "aura", "a": 1}, {"access": null}).has("access"))
 
 
@@ -1313,3 +1345,97 @@ func service_tests(dir: String) -> void:
 		and stopped == [me], [r11.state, stopped])
 	DirAccess.remove_absolute(Prefs.file(Prefs.OWN_BRAIN_FILE))
 	DirAccess.remove_absolute(Prefs.file(Service.STAMP))
+
+
+## The run box's Model dropdown, as the Unreal plugin's (the account frame's run_choices, autopilot/run_choice.py): read,
+## the entry it starts on, and what a run sends. The frames are the agent service's (tests/test_run_choice.py has them).
+const AURA_LIST_FRAME := {"type": "account", "mode": "aura", "signed_in": true, "run_choices": {
+	"agents": [{"id": "claude", "label": "Claude Code", "models": [{"id": "claude-opus-5-5", "label": "Autopilot's own (Claude Opus 5.5)", "own": true}]}],
+	"models": [
+		{"id": "claude-opus-5-5", "label": "Autopilot's own (Claude Opus 5.5)", "agents": ["claude"], "playable": true, "own": true},
+		{"id": "auto", "label": "Auto", "agents": ["opencode", "claude"], "playable": true},
+		{"id": "opus-5.5", "label": "Claude Opus 5.5", "agents": ["claude"], "playable": true, "cost_multiplier": 3},
+		{"id": "gpt-6.1-sol", "label": "GPT-6.1 Sol", "agents": ["codex"], "playable": true, "cost_multiplier": 1.5},
+		{"id": "grok-9", "label": "Grok 9", "agents": [], "playable": false, "reason": "not available for Autopilot runs yet"}],
+	"chosen": {"agent": "claude", "model": "claude-opus-5-5", "own": true}}}
+const AURA_ONE_ITEM_FRAME := {"type": "account", "mode": "aura", "signed_in": true, "run_choices": {
+	"agents": [{"id": "claude", "label": "Claude Code", "models": [{"id": "claude-opus-5-5", "label": "Claude Opus 5.5"}]}],
+	"chosen": {"agent": "claude", "model": "claude-opus-5-5"}}}
+const OWN_KEYS_FRAME := {"type": "account", "mode": "own_keys", "run_choices": {"agents": [
+	{"id": "opencode", "label": "OpenCode", "models": [{"id": "claude-opus-5-5", "label": "Claude Opus 5.5"}]},
+	{"id": "claude", "label": "Claude Code", "models": [{"id": "claude-opus-5-5", "label": "Claude Opus 5.5"}]}],
+	"chosen": {"agent": "claude", "model": "claude-opus-5-5"}}}
+
+
+func _pick(agent: String, model: String, own := false) -> Dictionary:
+	return {"agent": agent, "model": model, "own": own}
+
+
+func run_choice_tests() -> void:
+	# An older agent service (or Aura's own plugin's connection): nothing offered, no dropdown
+	check("run choices: none in the frame, not offered", not Model.run_choices_of({"type": "account", "mode": "own_keys"}).offered)
+	var aura := Model.run_choices_of(AURA_LIST_FRAME)
+	check("run choices: Aura's list read, in its order, own first", aura.offered and aura.aura_list and not aura.command_line
+		and aura.items.size() == 5 and aura.items[0].own and aura.items[0].model == "claude-opus-5-5"
+		and aura.items[0].label == "Autopilot's own (Claude Opus 5.5)", aura)
+	check("run choices: Auto sent with its first agent, all its agents kept", aura.items[1].agent == "opencode" and aura.items[1].agents.size() == 2)
+	check("run choices: Aura's entries aren't own; greyed with why", not aura.items[2].own and not aura.items[4].playable
+		and aura.items[4].reason == "not available for Autopilot runs yet")
+	check("run choices: chosen own", aura.chosen.agent == "claude" and aura.chosen.own)
+	var one := Model.run_choices_of(AURA_ONE_ITEM_FRAME)
+	check("run choices: through Aura with no list, the one item is Autopilot's own", not one.aura_list and one.items.size() == 1
+		and one.items[0].own and one.chosen.own, one)
+	var own := Model.run_choices_of(OWN_KEYS_FRAME)
+	check("run choices: own keys, labelled with the agent when more than one, never own", own.items.size() == 2
+		and own.items[0].label == "Claude Opus 5.5 · OpenCode" and not own.items[0].own and not own.chosen.own, own)
+	check("run choices: command_line read", Model.run_choices_of({"type": "account", "mode": "own_keys", "run_choices": {"agents": [],
+		"chosen": null, "command_line": true}}).command_line)
+	var many := [{"label": "no id"}]
+	for i in Model.MAX_RUN_MODELS + 10:
+		many.append({"id": "m%d" % i, "agents": ["claude"], "playable": true})
+	var cut := Model.run_choices_of({"type": "account", "mode": "aura", "run_choices": {"agents": [], "models": many, "chosen": null}})
+	check("run choices: a list too long is cut, no id skipped, chosen null unset", cut.items.size() == Model.MAX_RUN_MODELS
+		and cut.items[0].model == "m0" and cut.chosen.is_empty(), cut.items.size())
+
+	# Where the box starts: the run box's pick > serve's --model > this project's pick > the agent service's choice
+	var s := Model.start_run_model(aura, {}, false)
+	check("start: no project pick, chosen (own)", s.index == 0 and not s.missing, s)
+	check("start: this project's pick", Model.start_run_model(aura, _pick("claude", "opus-5.5"), false).index == 2)
+	check("start: Auto by any of its agents", Model.start_run_model(aura, _pick("claude", "auto"), false).index == 1)
+	check("start: own and one of Aura's with one id are told apart", Model.find_run_model(aura, _pick("claude", "claude-opus-5-5", false)) == -1)
+	s = Model.start_run_model(aura, _pick("opencode", "grok-9"), false)
+	check("start: a greyed one is never started on (missing)", s.index == 0 and s.missing, s)
+	s = Model.start_run_model(aura, _pick("opencode", "gone-model"), false)
+	check("start: not listed now: chosen, missing", s.index == 0 and s.missing, s)
+	s = Model.start_run_model(one, _pick("claude", "opus-5.5"), false)
+	check("start: before the list: own, missing", s.index == 0 and s.missing, s)
+	s = Model.start_run_model(aura, Model.pick_of(one.items[0]), false)
+	check("start: own kept before the list is own with it", s.index == 0 and not s.missing, s)
+	s = Model.start_run_model(aura, _pick("claude", "an-older-own-id", true), false)
+	check("start: own kept, another id now: own, not missing", s.index == 0 and not s.missing, s)
+	s = Model.start_run_model(one, _pick("claude", "claude-opus-5-5", false), false)
+	check("start: an Aura key with own's id kept, no list: own shown, missing", s.index == 0 and s.missing, s)
+	var flagged := Model.run_choices_of(AURA_LIST_FRAME)
+	flagged.command_line = true
+	s = Model.start_run_model(flagged, _pick("claude", "opus-5.5"), false)
+	check("start: --model over this project's pick (not missing)", s.index == 0 and not s.missing, s)
+	check("start: the run box's pick over --model", Model.start_run_model(flagged, _pick("claude", "opus-5.5"), true).index == 2)
+	check("start: own keys, chosen", Model.start_run_model(own, {}, false).index == 1)
+	check("start: own keys, the agent counts", Model.start_run_model(own, _pick("opencode", "claude-opus-5-5"), false).index == 0)
+	s = Model.start_run_model(own, _pick("codex", "gpt-6.1-sol"), false)
+	check("start: own keys, an agent not offered: chosen, missing", s.index == 1 and s.missing, s)
+	check("start: nothing to pick", Model.start_run_model({"offered": true, "aura_list": false, "command_line": false, "items": [],
+		"chosen": {}}, {}, false).index == -1)
+
+	# What a run sends: the agent, the model (Aura's key), and own with Aura's list or for the own entry
+	var run := {"kind": "auto"}
+	Model.add_run_pick(run, aura, aura.items[2])
+	check("run frame: agent, Aura's key, own false with the list", run.agent == "claude" and run.model == "opus-5.5" and run.own == false, run)
+	run = {}
+	Model.add_run_pick(run, own, own.items[0])
+	check("run frame: own keys, no own field", run.agent == "opencode" and not run.has("own"), run)
+	run = {}
+	Model.add_run_pick(run, one, one.items[0])
+	check("run frame: no list, own sent", run.own == true, run)
+	check("run pick kept: a saved one read back, junk read as none", Model.run_pick_of({"agent": "claude", "model": "x", "own": true})
+		== _pick("claude", "x", true) and Model.run_pick_of("junk").is_empty() and Model.run_pick_of({"agent": "claude"}).is_empty())

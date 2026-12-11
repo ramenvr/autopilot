@@ -9,7 +9,8 @@ shared, every call in full (docs/run-data.md).
                 response as the model gave it).
     RunTelemetry one run's: the above, the plugin told the usage as it grows, the recording (autopilot/media.py: every
                 run's, for the plugin's report; kept with the data when shared), and at the end telemetry/run.json,
-                the run's manifest.
+                the run's manifest (its `recording`: media.Recorder.summary; in a game of several players
+                `recording.players`, each other player's recording by player, with its `player` and `fps`).
 
 The decision model's calls are written by the runtime itself (autopilot/runtime.py, telemetry/decisions<n>.jsonl),
 beside the episode's trace: it is where each call's observation and the action taken are known.
@@ -45,6 +46,12 @@ def sharing(hello):
     (AUTOPILOT_SHARE=0). A run through Aura also needs the user's Aura account to allow it (autopilot/training.py)."""
     if (os.environ.get("AUTOPILOT_SHARE") or "").strip() == "0":
         return False
+    if (hello or {}).get("engine") == "roblox":
+        from . import account
+
+        # Studio cannot read preferences.json; its cached hello must never override a saved opt-out.
+        if account.preferences().get("share_data") is False:
+            return False
     return (hello or {}).get("share", True) is not False
 
 
@@ -320,6 +327,28 @@ class LLMProxy:
         headers["Accept-Encoding"] = "identity"
         sse, raw = SSE(), []
         status, answered = 502, False
+        counted = {}
+
+        def count():
+            # The call's usage, counted once: before the answer's last chunk goes to the caller, so whoever reads the
+            # usage after the call returns finds it (the caller's next read can come before this thread goes on)
+            if counted:
+                return counted["response"], counted["model"], counted["usage"]
+            response = sse.result() if sse.events else None
+            if response is None and raw:
+                try:
+                    response = json.loads(b"".join(raw))
+                except ValueError:
+                    response = {"_text": b"".join(raw).decode("utf-8", "replace")[:20000]}
+            model, usage = llm_usage(response)
+            if not model and isinstance(request, dict):
+                model = request.get("model")
+            if usage and record["path"].rstrip("/").endswith(("/messages", "/chat/completions", "/responses",
+                                                              "generateContent", "streamGenerateContent")):
+                self.usage.add("llm", model, **usage)
+            counted.update(response=response, model=model, usage=usage)
+            return response, model, usage
+
         try:
             r = self.http.request(h.command, f"{upstream}/{rest}", headers=headers, data=body or None, stream=True,
                                   timeout=UPSTREAM_TIMEOUT)
@@ -343,6 +372,7 @@ class LLMProxy:
                         raw.append(chunk)
                     h.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                     h.wfile.flush()
+                count()
                 h.wfile.write(b"0\r\n\r\n")
                 h.wfile.flush()
             finally:
@@ -357,18 +387,7 @@ class LLMProxy:
             else:
                 self._reply_error(h, 502, record["error"])
         ended = time.time()
-        response = sse.result() if sse.events else None
-        if response is None and raw:
-            try:
-                response = json.loads(b"".join(raw))
-            except ValueError:
-                response = {"_text": b"".join(raw).decode("utf-8", "replace")[:20000]}
-        model, usage = llm_usage(response)
-        if not model and isinstance(request, dict):
-            model = request.get("model")
-        if usage and record["path"].rstrip("/").endswith(("/messages", "/chat/completions", "/responses",
-                                                          "generateContent", "streamGenerateContent")):
-            self.usage.add("llm", model, **usage)
+        response, model, usage = count()  # (counted already unless the answer was cut short)
         record.update(status=status, ended=round(ended, 3), latency_s=round(ended - started, 3),
                       ttft_s=round(first_byte - started, 3) if first_byte else None, model=model, usage=usage,
                       response=response, stream=bool(sse.events))
@@ -468,13 +487,32 @@ class RunTelemetry:
             except Exception as e:  # noqa: BLE001 - its calls go on uncounted
                 print(f"note: {provider}'s calls aren't counted: {type(e).__name__}: {e}")
 
-    def recording(self):
-        """The run's recording as the result tells the plugin (media.Recorder.shown), or None."""
+    def recording(self, episode=None):
+        """The run's recording as the result tells the plugin (media.Recorder.shown: episode's, the one the report
+        named, else the last episode's), or None."""
         try:
-            return self.recorder.shown() if self.recorder is not None else None
+            return self.recorder.shown(episode) if self.recorder is not None else None
         except Exception as e:  # noqa: BLE001
             print(f"note: the recording isn't shown: {type(e).__name__}: {e}")
             return None
+
+    def players_recordings(self, episode):
+        """The other players' videos of an episode, in a game that plays several (media.Recorder.players_shown); []
+        when there are none."""
+        try:
+            return self.recorder.players_shown(episode) if self.recorder is not None else []
+        except Exception as e:  # noqa: BLE001
+            print(f"note: the other players' recordings aren't shown: {type(e).__name__}: {e}")
+            return []
+
+    def players_missing(self, episode):
+        """Why other players of a game that plays several have no video of an episode, {player: why}
+        (media.Recorder.players_missing); {} when none is missing."""
+        try:
+            return self.recorder.players_missing(episode) if self.recorder is not None else {}
+        except Exception as e:  # noqa: BLE001
+            print(f"note: the other players' recordings couldn't be read: {type(e).__name__}: {e}")
+            return {}
 
     def no_recording(self):
         """Why the run has no recording, in plain words (the result's `no_recording`); None when it has one."""
@@ -545,7 +583,9 @@ class RunTelemetry:
 
     def write_manifest(self):
         """telemetry/run.json: what the run was, what it used, and its files (docs/run-data.md). Its being there
-        says the run's data was shared: only such runs are sent (autopilot/training.py)."""
+        says the run's data was shared: only such runs are sent (autopilot/training.py). Its `recording` is player
+        1's (counts and each episode's video), with `players` (each other player's, by player) in a game of several
+        players."""
         from . import __version__, dataset
 
         hello = getattr(self.link, "hello", None) or {}
@@ -560,8 +600,8 @@ class RunTelemetry:
             "engine": {k: hello.get(k) for k in ("engine", "engine_version", "plugin_version", "host", "project_id")},
             "agent": {k: report.get(k) for k in ("agent", "client", "provider", "model", "fast", "turns",
                                                  "cost_usd")},
-            "outcome": {k: report.get(k) for k in ("outcome", "summary", "evidence", "findings", "episodes",
-                                                   "seconds", "stopped")},
+            "outcome": {k: report.get(k) for k in ("outcome", "summary", "evidence", "findings", "episode",
+                                                   "episodes", "seconds", "stopped")},
             "usage": self.usage.snapshot(),
             "recording": self.recorder.summary() if self.recorder else None,
             "clock": CLOCK,

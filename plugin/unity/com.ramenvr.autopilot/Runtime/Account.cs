@@ -41,6 +41,8 @@ namespace Autopilot.Playtest
         /// <summary>Aura's words when the team has no credits left for a run (null while it has some, or not said: an
         /// agent service from before it says none).</summary>
         public AccountCredits OutOfCredits;
+        /// <summary>The run box's Model dropdown's choices (run_choices; not offered when the frame has none).</summary>
+        public RunChoices RunChoices = new RunChoices();
 
         public static AccountInfo From(Dictionary<string, object> m)
         {
@@ -59,6 +61,7 @@ namespace Autopilot.Playtest
             a.LlmProviderSaid = string.IsNullOrEmpty(provider) ? null : provider;
             a.Bill = AccountBill.Read(Json.Obj(m, "bill"));
             a.OutOfCredits = AccountCredits.Read(Json.Obj(m, "out_of_credits"));
+            a.RunChoices = RunChoices.Read(m);
             return a;
         }
 
@@ -290,16 +293,20 @@ namespace Autopilot.Playtest
         public string Reason = "";
         /// <summary>The error in plain words, as the window shows it.</summary>
         public string Message = "";
+        /// <summary>"Use another account"'s sign-in: Aura's page asked to let the user pick the account (the frame's
+        /// another_account), and the window says what to do if it still shows the wrong one.</summary>
+        public bool AnotherAccount;
 
         public bool Going => State == Asked || State == Waiting;
 
-        public void Ask()
+        public void Ask(bool anotherAccount = false)
         {
             State = Asked;
             Url = "";
             Email = "";
             Reason = "";
             Message = "";
+            AnotherAccount = anotherAccount;
         }
 
         public void Reset()
@@ -309,6 +316,7 @@ namespace Autopilot.Playtest
             Email = "";
             Reason = "";
             Message = "";
+            AnotherAccount = false;
         }
 
         /// <summary>Take an `aura_sign_in` frame. A cancelled sign-in (the window's own Cancel) shows nothing: back to
