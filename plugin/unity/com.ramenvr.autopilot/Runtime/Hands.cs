@@ -799,13 +799,14 @@ namespace Autopilot.Playtest
 
         /// <summary>Every frame: held axes keep their value, leases run out (a brain gone quiet leaves nothing held).
         /// <paramref name="running"/>: a run is going, so in play the game gets the bridge's input alone (IsolateDevices,
-        /// LegacyInput.Isolated); between runs the person's input reaches it too.</summary>
+        /// LegacyInput.Isolated, and uGUI's input modules: UiInput); between runs the person's input reaches it too.</summary>
         public static void Tick(bool connected, bool running = false)
         {
             LegacyInput.Active = connected;
             var isolate = connected && running && Application.isPlaying;
             LegacyInput.Isolated = isolate;
             IsolateDevices(isolate);
+            UiInput.Tick(isolate);
             if (!connected)
             {
                 if (held.Count > 0) ReleaseAll();
