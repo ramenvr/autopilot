@@ -800,7 +800,7 @@ function Dock:_makeRunModel(row: Instance)
 	local cap = Instance.new("UISizeConstraint")
 	cap.MaxSize = Vector2.new(280, 28)
 	cap.Parent = b
-	T.pad(b, 9, 0, 6, 0)
+	T.pad(b, T.FIELD_PAD, 0, T.FIELD_PAD, 0) -- (its words and chevron as far in as the Time limit's number)
 	local inner = Instance.new("Frame")
 	inner.BackgroundTransparency = 1
 	inner.Size = UDim2.fromScale(1, 1)

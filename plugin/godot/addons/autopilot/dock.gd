@@ -952,6 +952,7 @@ func _build_composer() -> void:
 	_c_model.fit_to_longest_item = false
 	_c_model.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_c_model.custom_minimum_size = Vector2(0, HT.px(28))
+	_c_model.add_theme_constant_override("arrow_margin", HT.px(HT.FIELD_MARGINS.z))  # (the chevron as far in as the Time limit's number)
 	_c_model.tooltip_text = "The model this run plays with (kept for this project)"
 	_c_model.visible = false
 	_c_model.get_popup().index_pressed.connect(func(i: int) -> void:
