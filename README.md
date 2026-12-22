@@ -72,6 +72,28 @@ If you haven't already, download the Autopilot build for Roblox Studio from [try
 5. Enable the Roblox Studio MCP server. Find the `Assistant` panel in Roblox Studio, then go to `... > Settings > MCP Servers` and enable `Enable Studio as MCP server`. You should see "MCP Ready" on the bottom right corner.
 6. Run `autopilot serve` in a new terminal window. This terminal window must be open throughout your Autopilot use.
 
+### Step 2E: A three.js page in a browser (web, experimental)
+
+Follow these instructions if your game is a three.js page (a folder with an `index.html`). No plugin goes into the page: a connector opens it in a headless Chromium, finds its three.js scenes, and plays it with real key and mouse events.
+
+**Not tested on Fly yet.** No cloud machine has run the web engine so far; every number below comes from a local Docker run on a laptop.
+
+1. Install the autopilot command as in Step 2D, then the browser: `uv pip install -e ".[web]"` and `playwright install chromium` (from a clone of this repository).
+2. Run `autopilot serve` in one terminal window.
+3. In another, run `python -m autopilot.engines.web_connector connect --project <your page's folder>` (add `--watch` to see the browser). Pages that import `three` get it from its CDN unless `--three <three.js npm package folder>` names a local copy.
+
+On a machine without a GPU (a Linux server or a container), Chromium draws in software and a heavy page may draw only a few frames a second. These settings make it draw less; all are off unless set:
+
+| Setting | What it does |
+|---|---|
+| `AUTOPILOT_WEB_VIEWPORT=960x540` | A smaller page (default 1280x720). |
+| `AUTOPILOT_WEB_PIXEL_RATIO=0.5` | Draws at most this many device pixels per CSS pixel: 0.5 draws a quarter of the pixels, scaled up on screen. |
+| `AUTOPILOT_WEB_LEAN=1` | Turns off shadow maps, post-processing passes and multisample antialiasing while Autopilot plays. |
+
+With all three (960x540, 0.5, lean), the petal-field test page (`tests/fixtures/web/fx-petals`) drew about 14 frames a second instead of about 5. That was measured on one laptop (an Apple Silicon Mac, arm64) in a local Docker container limited to 2 CPUs, drawing in software; it is a test-page measurement, not a production figure.
+
+`--frames <file>` writes the page's real frame times (JSON lines, every half second), to see what a setting changed.
+
 ### Step 3: Onboarding
 
 The Autopilot onboarding flow installs the agent service and sets up the models (LLMs and decision models) for Autopilot to work.

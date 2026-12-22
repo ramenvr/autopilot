@@ -32,6 +32,9 @@ classifiers = [
 claude = ["claude-agent-sdk==0.2.164"]
 # The Codex agent (AUTOPILOT_AGENT=codex): OpenAI's Codex SDK and Codex itself (about 150 MB). OpenAI keys only
 codex = ["openai-codex==0.162.1"]
+# The web engine: three.js pages played in headless Chromium (engines/web_connector.py); then `playwright install
+# chromium`. 1.47.0 on 3.12 keeps to an existing Chromium build (1134); it doesn't install on 3.13+, where 1.55.0 does
+web = ["playwright==1.47.0; python_version < '3.13'", "playwright==1.55.0; python_version >= '3.13'"]
 dev = ["claude-agent-sdk==0.2.164", "pytest==9.1.1", "ruff==0.17.0"]
 
 [project.scripts]
@@ -44,9 +47,9 @@ include = ["autopilot*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-autopilot = ["KIT.md", "build.json", "engines/*.md", "engines/*.luau", "assistants/*.md", "workflows/*.md",
-         "agents/opencode_host/package.json", "agents/opencode_host/bun.lock", "agents/opencode_host/host.ts",
-         "qa_fonts/*.ttf", "qa_fonts/*.txt"]
+autopilot = ["KIT.md", "build.json", "engines/*.md", "engines/*.luau", "engines/*.js", "assistants/*.md",
+         "workflows/*.md", "agents/opencode_host/package.json", "agents/opencode_host/bun.lock",
+         "agents/opencode_host/host.ts", "qa_fonts/*.ttf", "qa_fonts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

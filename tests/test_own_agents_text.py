@@ -128,16 +128,19 @@ EXPECTED = {
     "system claude-code roblox-mcp": [80597, "14a460a30d3cf5b7381d1fcb5179c4f4eae7fd85222e956aed8ba4ff059eb595"],
     "system claude-code unity": [83412, "0eb1eaf0c1be1dea3ee76f0714cdc1090e52794b5df3b62c47bb14e236597600"],
     "system claude-code unreal": [71417, "76272847347a1e803ee590be1340af9bf2268492a8cd57111f89366b3c80deb3"],
+    "system claude-code web": [73961, "a1013f7dbec8df6893ced52ff1910c175740fad078af85c4678a2633be785535"],
     "system codex godot": [82589, "7ae76263c3a215f621b13e098017bed894c3373419c281fd6314a62bb2779fa2"],
     "system codex roblox": [86661, "b46edef927b028a8278b4887e0b183d06c0334522b766077dde27ede33937164"],
     "system codex roblox-mcp": [80741, "013491854d7464e1c237351a46b831eac7ae135ebb78b88e19151c9801ffcb67"],
     "system codex unity": [83556, "883ea5fcff12265af8b0f8b8ba2667dcf13ecba451129c55df7b87a7f342eb5b"],
     "system codex unreal": [71561, "0ca239005530f9cd3a32b17d0786ba7b5ca1565247c16c8ea32ae0fbe67000e8"],
+    "system codex web": [74105, "24a5476c2533eb7e4642505c926d088ba3668cf3b98a34390e351bf4ba1eda7c"],
     "system opencode godot": [82545, "897612a2976b290d591891e66b5ce7303add345ee51bb302de752bbfd4202cd3"],
     "system opencode roblox": [86617, "96a05e73a5bfd33460ce0f291d73d1524d34a36528d65ecfca8e2a58e482788d"],
     "system opencode roblox-mcp": [80697, "fcaef326ba936691a5af9f69a59d2f8eb4309d9257fb74252c9d0eddc2f0dee2"],
     "system opencode unity": [83512, "4118eb0e8d240558a1e46be4b0784f50acbfb95cfcbbb02547da7ddcaaef83f6"],
     "system opencode unreal": [71517, "28eb5b69e0a8360f016e35f3f3857fe6d3728019f0bf290ac7e1264a7e22cb28"],
+    "system opencode web": [74061, "1e98050cdfb46a1167aa12c6efb6d1e42c418a44b5df7e36580b802a52ee97ea"],
 }
 
 

@@ -36,6 +36,14 @@ pytest                            # the Python tests: no game engine, no keys, n
 
 The Python tests use a simulated game (`tests/conftest.py`, `tests/navsim.py`), so they run anywhere in a couple of minutes. Tests should not require a model, a key or a real engine.
 
+The web engine's browser tests (`tests/test_web_browser.py`) play three small three.js pages (`tests/fixtures/web/`) in a headless Chromium. They are skipped unless Playwright and a local three.js are there:
+
+```bash
+uv pip install -e ".[dev,web]" && playwright install chromium
+npm pack three@0.186.1 && tar xzf three-0.186.1.tgz   # three.js's npm package, in ./package
+AUTOPILOT_WEB_THREE=$PWD/package pytest -q tests/test_web_browser.py
+```
+
 ## Running from a clone
 
 1. **Add the plugin to a game:**

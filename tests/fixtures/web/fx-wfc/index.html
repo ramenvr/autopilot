@@ -1,0 +1,41 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>WFC Dungeon Creator</title>
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;height:100%;overflow:hidden;background:#0d1016;font:13px system-ui,sans-serif;color:#dfe6f0}
+#app{position:absolute;inset:0}
+#bar{position:absolute;top:8px;left:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;max-width:calc(100% - 300px)}
+button,input,textarea{font:inherit;color:inherit;background:#1d2430;border:1px solid #3a4558;border-radius:5px;padding:5px 9px}
+button{cursor:pointer;white-space:nowrap}label{display:flex;gap:5px;align-items:center;white-space:nowrap}button:hover{background:#2a3446}
+#seed{width:84px}
+#status{position:absolute;top:44px;left:8px;max-width:calc(100% - 300px);background:#0d1016cc;padding:3px 7px;border-radius:5px;font-size:12px;color:#9fb0c8}
+#status.err{color:#ff8a8a}
+#hint{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);background:#0d1016cc;padding:5px 10px;border-radius:6px;font-size:12px;text-align:center;max-width:90%}
+#editor{position:absolute;top:72px;left:8px;width:340px;max-width:calc(100% - 300px);background:#141a24f2;border:1px solid #3a4558;border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:5px}
+#editor[hidden]{display:none}
+#editor textarea{width:100%;box-sizing:border-box;resize:vertical;font:11px ui-monospace,monospace;white-space:pre}
+#tiles{height:200px}#rules{height:110px}
+#editor small{color:#8b9bb3;line-height:1.35}
+#edErr{color:#ff8a8a;font-size:12px;min-height:14px}
+</style></head>
+<body>
+<div id="app"></div>
+<div id="bar">
+  <button id="regen" title="New random seed and regenerate">Regenerate</button>
+  <label>Seed <input id="seed" type="number" value="1"></label>
+  <button id="walk">Walk (F)</button>
+  <button id="edit">Edit tiles</button>
+</div>
+<div id="status">…</div>
+<aside id="editor" hidden>
+  <b>Tile set</b>
+  <small>Sockets = [N, E, S, W, Up, Down]. <code>o</code> = walkable opening, <code>v</code> = stair shaft, <code>w</code> wall, others free. Tile named <code>solid</code> is scaled by Rock density. <code>rotate</code> adds 4 rotations. <code>deco:"pillar"</code> adds a pillar.</small>
+  <textarea id="tiles" spellcheck="false"></textarea>
+  <b>Adjacency rules</b>
+  <textarea id="rules" spellcheck="false"></textarea>
+  <div style="display:flex;gap:6px"><button id="apply">Apply &amp; regenerate</button><button id="reset">Reset defaults</button></div>
+  <div id="edErr"></div>
+</aside>
+<div id="hint" hidden></div>
+<script type="module" src="./src/main.js"></script>
+</body></html>

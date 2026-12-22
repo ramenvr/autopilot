@@ -1,6 +1,8 @@
 """The engines a game can be made in, each one adapter (see base.Engine): Unreal, Unity, Godot, Roblox (its Studio
-plugin) and roblox-mcp. The plugin's hello says which (`engine`; a plugin that doesn't say is Unreal's). roblox-mcp has
-no plugin inside Studio: its connector (engines/roblox_connector.py) speaks for Roblox Studio's built-in MCP server.
+plugin), roblox-mcp and web. The plugin's hello says which (`engine`; a plugin that doesn't say is Unreal's). roblox-mcp
+has no plugin inside Studio: its connector (engines/roblox_connector.py) speaks for Roblox Studio's built-in MCP server.
+web has no plugin in the page either: its connector (engines/web_connector.py) plays a three.js page in a headless
+Chromium.
 
 A project two engines could play (a Roblox place: roblox and roblox-mcp both can) goes to the engine registered first;
 AUTOPILOT_ENGINE (an engine's name) chooses one instead, for every project found by its path."""
@@ -13,8 +15,9 @@ from .roblox import Roblox
 from .roblox_connector import RobloxMcp
 from .unity import Unity
 from .unreal import Unreal
+from .web import Web
 
-ENGINES = {e.name: e for e in (Unreal(), Unity(), Godot(), Roblox(), RobloxMcp())}
+ENGINES = {e.name: e for e in (Unreal(), Unity(), Godot(), Roblox(), RobloxMcp(), Web())}
 DEFAULT = "unreal"
 
 
