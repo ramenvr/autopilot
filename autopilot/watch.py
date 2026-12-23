@@ -26,6 +26,7 @@ reads "the player ran into a laser beam" fixes the harness in one revision; one 
 """
 
 import json
+import os
 import re
 import threading
 import time
@@ -44,6 +45,22 @@ TIMEOUT = 60  # seconds one look may take
 REVIEW_MAX = 4  # deaths reviewed at an episode's end, at most (the latest)
 REVIEW_WAIT = 25.0  # seconds an episode's end waits for its reviews
 JEV_FAILURES = 2  # Jev answers about pictures failing this often in a row: the vision model from then on
+# What a vision model's error says when the next ask would get the same (a model that takes only text, one the relay
+# doesn't offer, a key refused): the run stops asking it, and the watcher stops when nothing is left to look with.
+# AUTOPILOT_WATCH_BREAKER=0 asks on after every error, as before.
+PERMANENT = ("model not available", "takes only text", "can't look at pictures", "no vision model",
+             "no model that looks", "not_found_error", "authentication_error", "permission_error", "invalid_api_key")
+
+
+def permanent_error(e):
+    """Whether a look's error would come again on every look of the run (see PERMANENT)."""
+    if (os.environ.get("AUTOPILOT_WATCH_BREAKER") or "").strip() == "0":
+        return False
+    s = str(e).lower()
+    if any(p in s for p in PERMANENT):
+        return True
+    return bool(re.search(r"\b(400|403|404)\b", s)) and any(w in s for w in ("model", "vision", "image"))
+
 
 # The default questions, asked at every look. The player is "the player character" to a model that sees the picture
 DEFAULT = {
@@ -137,7 +154,7 @@ class Looker:
         """Why no look can be made at all (no frames, no model that looks), or None."""
         if self.frames is None:
             return "the game isn't filmed in this run"
-        if self.jev is None and self.route is None:
+        if (self.jev is None or self.jev_failed >= JEV_FAILURES) and self.route is None:
             return "no model that looks at pictures (no Jev, and no vision model of the agent's provider)"
         return None
 
@@ -189,9 +206,7 @@ class Looker:
         if not frames:
             return None
         parts = vision.frame_parts(frames) + [("text", question)]
-        wire = vision.Wire(self.route, self.provider, usage=self.usage, proxied=self.proxied, named=self.named)
-        text, model, usage = wire.ask(parts, vision.SYSTEM, 600, vision.EFFORT)
-        self.route = wire.route
+        text, model, usage = self._ask(parts, vision.SYSTEM, 600)
         with self.lock:
             self.calls["describe"] += 1
         self._log("describe", frames, {"q": question}, {"text": text, "model": model})
@@ -245,18 +260,28 @@ class Looker:
         if facts:
             parts.append(("text", "What the game's numbers say now: " + json.dumps(facts, default=str)[:1500]))
         parts.append(("text", "Questions:\n" + "\n".join(asked)))
-        wire = vision.Wire(self.route, self.provider, usage=self.usage, proxied=self.proxied, named=self.named)
-        text, model, usage = wire.ask(parts, SYSTEM, 800, vision.EFFORT)
-        self.route = wire.route
+        text, model, usage = self._ask(parts, SYSTEM, 800)
         with self.lock:
             self.calls["model"] += 1
         return parse_answers(text, questions)
 
+    def _ask(self, parts, system, max_tokens):
+        """The vision model's (text, model, usage); an error the next ask would get too drops the route for the run."""
+        from . import vision
+
+        wire = vision.Wire(self.route, self.provider, usage=self.usage, proxied=self.proxied, named=self.named)
+        try:
+            out = wire.ask(parts, system, max_tokens, vision.EFFORT)
+        except Exception as e:
+            if permanent_error(e):
+                self.route = None
+            raise
+        self.route = wire.route
+        return out
+
     def _log(self, kind, frames, questions, answers):
         if not self.log:
             return
-        import os
-
         line = {"wall": round(time.time(), 3), "kind": kind,
                 "frames": [{"t": f["t"], "wall": round(f["wall"], 3)} for f in frames],
                 "questions": jsonable_questions(questions) if kind == "look" else questions, "answers": answers}
@@ -519,6 +544,12 @@ class Watcher:
             if self.failures <= 2:
                 self.trace("watch_error", t=t, trigger=trigger, error=f"{type(e).__name__}: {e}"[:300])
             self.last_wall, self.last_t = time.time(), t
+            # (nothing left to look with for the rest of the run: no more looks, each would fail the same way)
+            if permanent_error(e):
+                why = self.looker.available() or (str(e) if "no model that looks" in str(e).lower() else None)
+                if why:
+                    self.trace("watch_off", t=t, why=f"{why}"[:300])
+                    self.stop()
             return
         self.looks += 1
         self.last_wall, self.last_t = time.time(), t
