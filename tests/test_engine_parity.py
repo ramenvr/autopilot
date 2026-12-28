@@ -6,7 +6,7 @@ from autopilot import engines
 def test_every_engine_sends_the_games_errors():
     # Unreal, Unity and Godot all send the errors the game logs in play (`log` events: Godot's addon from its Logger,
     # lib/detectors.gd), so an episode without any can say "no errors logged"
-    for name in ("unreal", "unity", "godot"):
+    for name in ("unreal", "unity", "godot", "sbox"):
         assert engines.get(name).error_log, name
 
 
@@ -145,6 +145,7 @@ def test_every_engines_plugin_refuses_an_argument_name_its_function_doesnt_take(
         "unity": "plugin/unity/com.ramenvr.autopilot/Runtime/Reflect.cs",
         "godot": "plugin/godot/addons/autopilot/lib/rc.gd",
         "roblox": "plugin/roblox/src/Rc.luau",
+        "sbox": "plugin/sbox/Editor/World.cs",
     }
     for name, rel in sources.items():
         source = open(os.path.join(root, rel), encoding="utf-8").read()
@@ -167,13 +168,15 @@ def test_every_plugin_mutes_what_the_project_muted():
         "unity": (root / "unity/com.ramenvr.autopilot/Runtime/Detectors.cs").read_text("utf-8"),
         "godot": (root / "godot/addons/autopilot/lib/detectors.gd").read_text("utf-8"),
         "roblox": (root / "roblox/src/Detectors.luau").read_text("utf-8"),
+        "sbox": (root / "sbox/Editor/Detectors.cs").read_text("utf-8"),
     }
     takes = {"unreal": 'TryGetArrayField(TEXT("mute")', "unity": 'TryGetValue("mute"', "godot": 'args.get("mute")',
-             "roblox": "type(args.mute) == \"table\""}
+             "roblox": "type(args.mute) == \"table\"", "sbox": 'a["mute"] is JsonArray'}
     drops = {"unreal": "Muted.Contains(Detector) || Muted.Contains(Signature)",
              "unity": "muted.Contains(detector) || muted.Contains(signature)",
              "godot": 'muted.has(sig) or muted.has(str(f.get("detector", "")))',
-             "roblox": "self.muted[sig] or self.muted[f.detector]"}
+             "roblox": "self.muted[sig] or self.muted[f.detector]",
+             "sbox": "muted.Contains( detector ) || muted.Contains( signature )"}
     for name, source in sources.items():
         assert takes[name] in source and drops[name] in source, name
     assert 'TEXT("max_distance")' in sources["unreal"] and '"max_distance"' in sources["unity"]
