@@ -85,6 +85,19 @@ Autopilot plays up to three games side by side in the editor (Unreal), one run i
 - Don't end your turn while a run's subagent is still going: wait for each one's result (a session run without a
   person, `claude -p` or `codex exec`, ends with your turn, and its subagents with it).
 
+## Fix it and test again (s&box)
+
+Only when the user asks for a fix too, in an s&box project (a folder with a .sbproj): the run comes first and reports as
+above, then fix, then a run on the fix. Never change the game's files while a run goes.
+
+1. Fix the cause in the project's code with your own tools, as small as it can be.
+2. Saving compiles it and swaps it into the open editor. Wait for that: from the project's folder,
+   `<s&box folder>/bin/managed/sbox-cli --call compile_status` until `IsBuilding` is false; fix what it lists as errors.
+3. `start_run` with `kind` verify and what should now be true ("the gate opens when the lever is pulled"). Say it is
+   fixed only when that run's `report` says so; otherwise go back to 1, three times at most, then tell the user.
+
+The user can have the tests that passed before replayed at each save: `autopilot regress --project <folder> --on-save`.
+
 ## Headless
 
 When the user asks for Autopilot headless (no window, no editor), pass `headless` true with every `start_run`:
@@ -97,7 +110,7 @@ editor). Unity opens a project in one editor at a time: a headless Unity game ne
 editor.
 
 Use Autopilot's own file tools for the game's folder (paths relative to it), never your own, and don't change the
-user's project or the game's files: the game is acted on only through play, with Autopilot's tools. The user can
+user's project or the game's files during a run: the game is acted on only through play, with Autopilot's tools. The user can
 watch the run in the Autopilot tab, stop it there, or steer it; what they type there reaches you with your next tool
 result. A hint leaves the episode playing; a redirect ended the episode there and changes the request from then on.
 After either, they likely want play to go on from where it is: prefer run_harness restart=False unless what they said

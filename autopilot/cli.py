@@ -1466,6 +1466,11 @@ def cmd_regress(link, args):
     game = Game(link, codexmod.Codex.for_project(project))
     try:
         with run_holds(link):  # (the replays drive the game: another game's plugin can't take the link over)
+            if getattr(args, "on_save", False):
+                from . import regress
+
+                folder = args.path or remember_project(project, None)
+                return regress.on_save(link, folder, lambda: regress_on(game, project, args, link=link))
             return regress_on(game, project, args, link=link)
     finally:
         if getattr(args, "game_process", None) is not None:
@@ -2077,6 +2082,10 @@ def parser():
                                              "port)")
     rg.add_argument("--engine", help="the game's executable (default: the engine adapter's)")
     rg.add_argument("--no-launch", action="store_true", help="don't start the game: wait for the editor's plugin")
+    rg.add_argument("--on-save", action="store_true",
+                    help="stay, and replay again each time the game's code is saved, in the editor still open, until "
+                         "Ctrl+C (s&box, which swaps in changed code by itself); with --recorded no replay costs "
+                         "anything")
     qa = sub.add_parser("qa", help="Autopilot QA: a window that replays a game's regressions on a build of it "
                                    "(autopilot regress --build) and runs tests on it (autopilot play --build)")
     qa.add_argument("--build", help="the build to start with (remembered from the last time otherwise)")

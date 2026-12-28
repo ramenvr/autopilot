@@ -41,6 +41,7 @@ Only an episode that started from a restarted level is saved (one that went on f
 play needs that state, which a replay can't rebuild): the latest such episode that ended done, else none.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -49,8 +50,10 @@ import sys
 import time
 import types
 
+import requests
+
+from . import engines, runtime
 from . import levels as levelsmod
-from . import runtime
 
 FILE = "regression.json"
 TOLERANCE = 0.25
@@ -541,3 +544,79 @@ def summary(results):
     return {"passed": sum(1 for r in results if r["passed"]), "total": len(results),
             "failed": sorted(r["id"] for r in results if not r["passed"]),
             "flaky": sorted(r["id"] for r in results if r.get("flaky")), "results": results}
+
+
+# -- again on each save -------------------------------------------------------------------------------------------
+
+SETTLE = 1.0  # seconds without another save before the saved code is waited for
+COMPILE_WAIT = 90.0  # seconds the editor may take to compile it and swap it in
+NO_RELOAD = 6.0  # seconds after which a save that brought no reload is taken as one that needs none (a comment)
+
+
+def code_files(engine, folder):
+    """{path: when it was saved} of the game's own code: the files its codex takes, but its scenes and the editor's
+    code (which change with no play of the game changing)."""
+    out = {}
+    for base, dirs, names in os.walk(folder):
+        rel = os.path.relpath(base, folder).replace(os.sep, "/")
+        rel = "" if rel == "." else rel + "/"
+        dirs[:] = [d for d in dirs if not engine.skip_dir(rel + d) and rel + d != "Editor"]
+        for name in names:
+            if name.lower().endswith((".cs", ".razor", ".scss")) and engine.codex_path(rel + name):
+                with contextlib.suppress(OSError):
+                    out[rel + name] = os.stat(os.path.join(base, name)).st_mtime_ns
+    return out
+
+
+def code_swapped_in(link, resumes, now=time.monotonic, sleep=time.sleep):
+    """Wait until the editor has compiled what was saved and plays on with it: the plugin comes back from the reload
+    (link.resumes, past the count from before the save). The compiler's errors, [] when it went in."""
+    start = quiet = now()
+    while now() - start < COMPILE_WAIT:
+        try:
+            state = link.request("code", {}, timeout=10)
+        except requests.RequestException:  # (in the middle of the reload)
+            state = {"building": True}
+        if state.get("building"):
+            quiet = now()
+        elif state.get("errors"):
+            return state["errors"]
+        elif link.resumes > resumes or now() - quiet > NO_RELOAD:
+            return []
+        sleep(0.5)
+    return [f"the editor hadn't compiled it after {COMPILE_WAIT:.0f}s"]
+
+
+def on_save(link, folder, replay, say=print, sleep=time.sleep):
+    """replay() now and after each save of the game's code, until Ctrl+C: the last one's exit code."""
+    engine = engines.for_hello(link.hello)
+    if engine.name != "sbox":
+        say(f"--on-save is for s&box, which swaps in changed code by itself: {engine.title or engine.name} isn't it")
+        return 1
+    if not folder or not os.path.isdir(folder := engine.project_folder(folder)):
+        say("--on-save needs the project's folder (--project)")
+        return 1
+    seen, resumes = code_files(engine, folder), link.resumes
+    code = replay()
+    try:
+        while True:
+            say("Waiting for a save (Ctrl+C ends it)")
+            while (files := code_files(engine, folder)) == seen:
+                sleep(1.0)
+            while True:  # (a tool may save several files)
+                sleep(SETTLE)
+                if (later := code_files(engine, folder)) == files:
+                    break
+                files = later
+            changed = sorted(p for p in {*seen, *files} if seen.get(p) != files.get(p))
+            say(f"Saved: {', '.join(changed[:5])}" + (f" and {len(changed) - 5} more" if len(changed) > 5 else ""))
+            seen = files
+            errors = code_swapped_in(link, resumes)
+            resumes = link.resumes
+            if errors:
+                code = 1
+                say("It doesn't compile, so nothing was replayed:\n  " + "\n  ".join(errors))
+                continue
+            code = replay()
+    except KeyboardInterrupt:
+        return code

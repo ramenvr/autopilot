@@ -8,7 +8,7 @@ is."""
 import re
 from dataclasses import dataclass, field
 
-FILE_ENDINGS = (".umap", ".unity", ".tscn", ".scn")
+FILE_ENDINGS = (".umap", ".unity", ".tscn", ".scn", ".scene")
 
 
 @dataclass

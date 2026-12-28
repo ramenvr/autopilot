@@ -11,10 +11,11 @@ from .base import Engine, OpEngine, build_executable  # noqa: F401
 from .godot import Godot
 from .roblox import Roblox
 from .roblox_connector import RobloxMcp
+from .sbox import Sbox
 from .unity import Unity
 from .unreal import Unreal
 
-ENGINES = {e.name: e for e in (Unreal(), Unity(), Godot(), Roblox(), RobloxMcp())}
+ENGINES = {e.name: e for e in (Unreal(), Unity(), Godot(), Roblox(), RobloxMcp(), Sbox())}
 DEFAULT = "unreal"
 
 
