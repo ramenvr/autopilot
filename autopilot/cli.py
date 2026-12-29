@@ -66,7 +66,17 @@ from . import codex as codexmod
 from . import detectors as detectorsmod
 from . import instructions as instructionsmod
 from . import levels as levelsmod
-from .agents.session import HINT, REDIRECT, STEER_MODES, Steering, cut_off, default_timeout, go_on, scrub
+from .agents.session import (
+    HINT,
+    REDIRECT,
+    STEER_MODES,
+    Steering,
+    cut_off,
+    default_timeout,
+    editor_stopped_report,
+    go_on,
+    scrub,
+)
 from .agents.session import model as agent_model
 from .kit.game import Game
 from .words import change_text, plain_words  # noqa: F401 (what the user reads; also cli.plain_words)
@@ -194,6 +204,31 @@ def run_holds(link):
                 state.pop("run", None)
 
 
+class RunStop:
+    """stop() for one run: true once its user stopped it (`stop`, when given), or its editor did
+    (bridge.EDITOR_STOPPED_CLOSE). A plugin that connects again after that brings another editor, whose game isn't the
+    run's: the run still ends, and a run started from there is none of its business."""
+
+    def __init__(self, link, stop=None):
+        self._stop = stop or (lambda: False)
+        state = getattr(link, "_state", None)  # (a LiveLink's, a Lane's too)
+        stops = state.get("editor_stops") if isinstance(state, dict) else None
+        self._stops = stops if stops is not None else []
+        # (an editor that stopped just before the run began, its link still the current one, is this run's too. The link
+        # says so a moment before the list does: then the list's last is an earlier editor's, and this one's comes)
+        n = len(self._stops)  # (read once: one added from here on is this run's)
+        gone = n > 0 and getattr(state.get("current"), "editor_stopped", None) == self._stops[n - 1]
+        self._before = n - gone
+
+    def editor_stopped(self):
+        """"the editor stopped: <why>" once it has, else None."""
+        stops = self._stops[self._before:]
+        return stops[0] if stops else None
+
+    def __call__(self):
+        return bool(self._stop()) or self.editor_stopped() is not None
+
+
 # -- the project on disk ------------------------------------------------------------------------------------------
 
 def remember_project(project, path, engine=None):
@@ -270,14 +305,23 @@ class StoppedWhileWaiting(Exception):
 
 class EndsIfGameWontStart:
     """Around a run's setup: a GameWontStart, or a StoppedWhileWaiting, ends it there (kept in .error, the run's
-    report: wont_start_report, stopped_waiting_report)."""
+    report: wont_start_report, stopped_waiting_report). So does whatever failed because the run's editor stopped (stop:
+    its RunStop; kept in .editor_stopped: session.editor_stopped_report)."""
 
-    error = None
+    error = editor_stopped = None
+
+    def __init__(self, stop=None):
+        self.stop = stop
 
     def __enter__(self):
         return self
 
     def __exit__(self, kind, e, tb):
+        if self.stop is not None and isinstance(e, Exception) and not isinstance(e, GameWontStart):
+            self.editor_stopped = self.stop.editor_stopped()
+            if self.editor_stopped:
+                print(f"note: {self.editor_stopped} ({type(e).__name__}: {e})")
+                return True
         if isinstance(e, (GameWontStart, StoppedWhileWaiting)):
             self.error = e
             return True
@@ -555,6 +599,8 @@ def result_frame(report, prompt, kind=None):
                for c in report.get("level_modified", []) or [] if isinstance(c, dict)]
     # What the user must know to trust the outcome or to get a better one (the game's picture couldn't be looked at)
     alerts = {"alerts": [str(a) for a in report["alerts"]]} if report.get("alerts") else {}
+    # Why there is no result (the editor stopped), for a goal's as well: not reached, but not for the game's fault
+    none = {"no_result": str(report["no_result"])} if report.get("no_result") else {}
     # What the last harness played was written on and what was read for it (session.read_summary), in lines
     read = report.get("read") if isinstance(report.get("read"), dict) else {}
     read = {"read": [str(line) for line in read["lines"]]} if read.get("lines") else {}
@@ -562,9 +608,9 @@ def result_frame(report, prompt, kind=None):
         # (a claim reported as a goal: achieved is shown true)
         verdict = outcome if outcome in VERDICTS else "CONFIRMED" if outcome == "achieved" else "INCONCLUSIVE"
         return {"verdict": verdict, "reason": summary, "claim": prompt, "evidence": evidence, "changes": changes,
-                "exit_code": EXIT[verdict], **alerts, **read}
+                "exit_code": EXIT[verdict], **alerts, **none, **read}
     return {"kind": "goal", "reached": outcome in ("achieved", "CONFIRMED"), "goal": prompt,
-            "notes": [summary] + evidence + findings, "changes": changes, "exit_code": code, **alerts, **read}
+            "notes": [summary] + evidence + findings, "changes": changes, "exit_code": code, **alerts, **none, **read}
 
 
 def prompt_of(run):
@@ -878,7 +924,8 @@ def run_prompt(link, prompt, path=None, model=None, timeout=None, stop=None, sen
     (telemetry.sharing, and for a run through Aura the user's Aura account), it is kept whole in the run's
     telemetry/ folder and sent once the plugin has the result (autopilot/training.py).
     """
-    run = upload = kept = learned = recording = recordings = missing = None
+    stop = RunStop(link, stop)
+    report = run = upload = kept = learned = recording = recordings = missing = None
     credits_refused = False
     if feed is not None:
         feed.start()
@@ -936,7 +983,7 @@ def run_prompt(link, prompt, path=None, model=None, timeout=None, stop=None, sen
             credits_refused = True
     else:
         # (a game that won't start ends the run in its setup: Aura's run is finished all the same)
-        ends = EndsIfGameWontStart()
+        ends = EndsIfGameWontStart(stop)
         with ends, run or contextlib.nullcontext(), contextlib.ExitStack() as setup:
             if not kind:
                 kind, tested = told_kind(link, prompt)
@@ -995,7 +1042,7 @@ def run_prompt(link, prompt, path=None, model=None, timeout=None, stop=None, sen
                                          describer=describer, **({"desk": desk} if desk is not None else {}))
                 # A run through Aura whose agent stopped before it reported, its premium credits used up: it goes on
                 # on the team's free allowance with the agent Aura names, from where it was (go_on_aura_free)
-                if run is not None and desk is None and cut_off(report) and not (stop and stop()):
+                if run is not None and desk is None and cut_off(report) and not stop():
                     left = (timeout or default_timeout()) - (time.time() - started)
                     report = go_on_aura_free(link, run, tel, report, left, game=game, project=project, asked=asked,
                                              run_id=run_id, activity=activity, stop=stop, steering=steering,
@@ -1013,13 +1060,16 @@ def run_prompt(link, prompt, path=None, model=None, timeout=None, stop=None, sen
             missing = None if recording else tel.no_recording()
             # (before the memory is saved and the run's data sent: both take report.json as it is now)
             keep_in_report(tel.run_dir, recording, recordings, missing, report)
-            if keep_game_open and not (stop and stop()):
+            if keep_game_open and not stop():
                 keep_game(game)  # (the next run of the agent's goes on in it)
-            else:
+            elif not stop.editor_stopped():  # (its game went with it: another editor's isn't this run's to close)
                 close_game(link)  # (every harness has run, and the recording has stopped)
             if share:
                 upload = (root, project if run else key, run)
-        if isinstance(ends.error, StoppedWhileWaiting):
+        if ends.editor_stopped:
+            # (what the run had reported by then stands: only what comes after it failed)
+            report = report or editor_stopped_report(ends.editor_stopped)
+        elif isinstance(ends.error, StoppedWhileWaiting):
             report = stopped_waiting_report(kind)
         elif ends.error is not None:
             report = wont_start_report(kind, ends.error)
@@ -1268,7 +1318,7 @@ def mirror_events(link, args):
 
 
 REPORT_FIELDS = ("run", "project", "prompt", "outcome", "summary", "evidence", "findings", "alerts", "read",
-                 "episodes", "seconds", "cost_usd", "visual")
+                 "episodes", "seconds", "cost_usd", "visual", "no_result")
 
 
 def cmd_play(link, args):
