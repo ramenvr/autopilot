@@ -21,6 +21,7 @@ import time
 import uuid
 
 import requests
+from websockets.exceptions import ConnectionClosed
 
 import autopilot
 
@@ -33,6 +34,11 @@ DEFERRED_SLACK = 15.0  # extra seconds for requests that answer when they finish
 # RESUME_SECONDS for a hello with {"resume": <its session>} on a new connection, holding what is sent meanwhile
 RELOAD_CLOSE = 1012
 RESUME_SECONDS = 90.0
+# A plugin that closes with this code says the editor itself stopped (it crashed, hung or was shut down) and the game
+# with it: the run going ends with no result, not with a verdict on the game (autopilot/cli.py's RunStop). The close's
+# reason (a WebSocket's takes 123 bytes; over HTTP, close's `reason`) says why, in words for the user; it may be empty.
+# Any other close, with whatever reason, is a plugin that disconnected
+EDITOR_STOPPED_CLOSE = 4001
 # A plugin started with a run on its command line (hello "run") that loses the result and connects again says the same
 # hello: within this many seconds of that run, the brain answers it with the run's result (or an error), never a second
 # run (autopilot/cli.py)
@@ -121,6 +127,7 @@ class Link:
         self.async_errors = []  # error answers to them
         self._lock = threading.Lock()
         self.closed = None  # why the connection ended, once it has
+        self.editor_stopped = None  # ... "the editor stopped: <why>", when the plugin said so (EDITOR_STOPPED_CLOSE)
         self.hello = None  # the plugin's hello frame
         self.game_time = None  # the latest game time the plugin reported
         self.game_time_at = None  # ... and the wall time (time.time()) it came in
@@ -166,7 +173,10 @@ class Link:
                     raise requests.ConnectionError("the game is reconnecting (too much waiting for it)")
                 self._held.append(frame)
                 return
-            self._send(frame)
+            try:
+                self._send(frame)
+            except (ConnectionClosed, OSError) as e:  # (closed a moment ago: closed says so, and why, once it is read)
+                raise requests.ConnectionError("the game is disconnected (its connection has just closed)") from e
 
     def suspend(self, bound=None):
         """The plugin's connection closed for a reload (RELOAD_CLOSE): hold what is sent until it resumes. Requests
@@ -407,6 +417,12 @@ class Link:
             return self.messages.get(timeout=timeout)
         except queue.Empty:
             return None
+
+
+def editor_stopped_words(reason):
+    """What a run is told of a close with EDITOR_STOPPED_CLOSE: "the editor stopped", and the close's reason if any."""
+    reason = " ".join(str(reason or "").split())[:300]
+    return "the editor stopped" + (f": {reason}" if reason else "")
 
 
 def _player_of(message):
@@ -687,7 +703,7 @@ def pipe(ws, key, state):
 #   GET  /v1/http/poll?peer=id   -> a JSON list of the frames sent to it since, waiting up to HTTP_POLL_SECONDS for one
 #                                   (410 once the connection has ended)
 #   POST /v1/http/send?peer=id   <- a JSON list of its frames, in order
-#   POST /v1/http/close?peer=id&code=<close code>
+#   POST /v1/http/close?peer=id&code=<close code>&reason=<why, optional>
 # A peer that doesn't poll for HTTP_IDLE_SECONDS is closed. Everything else is as over the WebSocket (HttpPeer stands in
 # for one in serve_local's handler): the hello, the welcome, a reload's resume, the pipe.
 HTTP_PATH = "/v1/http/"
@@ -697,7 +713,8 @@ HTTP_IDLE_SECONDS = 45.0
 
 class HttpPeer:
     """One plugin connection over HTTP (above), with as much of a websockets connection as serve_local's handler
-    uses: request.path and .headers, remote_address, recv, send, iteration over what comes in, close, close_code."""
+    uses: request.path and .headers, remote_address, recv, send, iteration over what comes in, close, close_code,
+    close_reason."""
 
     def __init__(self, path, headers, remote_address):
         import types
@@ -706,6 +723,7 @@ class HttpPeer:
         self.request = types.SimpleNamespace(path=path, headers=headers)
         self.remote_address = remote_address
         self.close_code = None
+        self.close_reason = None
         self.closed = False
         self.last_poll = time.time()
         self._inbox = queue.Queue()  # (frames' texts from the plugin; None: closed)
@@ -755,7 +773,7 @@ class HttpPeer:
                 return
             self.closed = True
             if self.close_code is None:
-                self.close_code = code
+                self.close_code, self.close_reason = code, reason
             self._cond.notify_all()
         self._inbox.put(None)
 
@@ -836,7 +854,7 @@ def serve_http(host, port, handler, state):
                     code = int(q.get("code") or 1000)
                 except ValueError:
                     code = 1000
-                peer.close(code)
+                peer.close(code, q.get("reason") or "")
                 return self._answer(200)
             self._answer(404, '{"error": "not found"}')
 
@@ -887,7 +905,8 @@ def serve_local(host="127.0.0.1", port=8765, wait=None, role="cli", announce_as=
     from websockets.sync.server import serve
 
     ready = queue.Queue()
-    state = {"current": None, "sessions": {}, "pipes": {}, "pipes_lock": threading.Lock()}
+    state = {"current": None, "sessions": {}, "pipes": {}, "pipes_lock": threading.Lock(),
+             "editor_stops": []}  # (Link.editor_stopped of each link that was the current one when its editor stopped)
 
     def handler(ws):
         path = str(getattr(getattr(ws, "request", None), "path", "") or "")
@@ -963,6 +982,10 @@ def serve_local(host="127.0.0.1", port=8765, wait=None, role="cli", announce_as=
             return
         if link.bound is not token:
             return  # (already resumed on a newer connection)
+        if code == EDITOR_STOPPED_CLOSE:
+            why = link.editor_stopped = editor_stopped_words(getattr(ws, "close_reason", None))
+            if state["current"] is link:  # (before the link closes: whoever finds it closed finds why)
+                state["editor_stops"].append(why)
         end(link, why)
 
     def end(link, why):

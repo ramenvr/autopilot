@@ -666,6 +666,7 @@ class Session:
         self.research_up = False  # (their end is logged once)
         self.sandbox = None  # autopilot.sandbox.Sandbox: model-written code runs there (see _remote)
         self.stop = lambda: False  # true once the run must end (the user pressed Stop, the budget ran out)
+        self.editor_stopped = lambda: None  # why the run has no result, once its editor stopped (cli.RunStop)
         self.report_asked = False  # the agent stopped with the time up and was asked for the report (next_message)
         self.reported_at_time_up = False  # the run closed play before the agent reported: for the report, in fact
         self.steering = Steering()
@@ -1798,6 +1799,10 @@ class Session:
         return reply
 
     def do_report(self, args):
+        gone = self.editor_stopped()
+        if gone:  # (what the agent makes of a game that went away isn't a result: finish() says there is none)
+            self.note(f"not reported: {gone}")
+            return f"Not reported: {gone}, so this run ends with no result."
         refused = None
         if self.episodes == 0 and str(args.get("outcome", "")).upper() != "INCONCLUSIVE":
             # Probes check assumptions; play is Jev's, in the harness. A verdict or goal resting on probes alone
@@ -2409,6 +2414,7 @@ def open_session(game, project, prompt, run_id=None, say=None, client=None, time
     session.play_seconds = float(play_seconds) if play_seconds else None
     stopped = stop or (lambda: False)
     session.stop = lambda: bool(stopped()) or session.out_of_time()
+    session.editor_stopped = getattr(stop, "editor_stopped", session.editor_stopped)
     if steering is not None:
         session.steering = steering
     session.describer = describer
@@ -2731,6 +2737,13 @@ def read_summary(session):
     return out
 
 
+def editor_stopped_report(why):
+    """The report of a run whose editor stopped before it reported (why: "the editor stopped: ..."): no result, for a
+    goal as for a claim."""
+    return {"outcome": "INCONCLUSIVE", "summary": f"No result: {why}. This run can't say whether the game works.",
+            "evidence": [], "no_result": why}
+
+
 def finish(session, started, stopped, last_text, **facts):
     """The request's report: what the agent reported (or, when it reported nothing, a fallback saying why), with the
     run's facts added. Saved as report.json in the run's folder. started: time.time() when the agent started;
@@ -2740,11 +2753,14 @@ def finish(session, started, stopped, last_text, **facts):
     final `alerts`, their paths relative to the run's folder."""
     if session.out_of_time():  # (an exploration ended by its minutes of play, not by the user)
         stopped = f"its {session.play_seconds / 60:.0f} minutes of play were up"
-    report = report_words(session.report or {
+    gone = None if session.report else getattr(session, "editor_stopped", lambda: None)()
+    if gone:
+        stopped = gone
+    report = report_words(session.report or (editor_stopped_report(gone) if gone else {
         "outcome": ("explored" if session.out_of_time() else
                     "INCONCLUSIVE" if re.match(r"(?i)\s*verify", session.prompt) else "not_achieved"),
         "summary": f"{NO_REPORT} ({stopped or 'the agent ended without one'}). Last words: {last_text}",
-        "evidence": []})
+        "evidence": []}))
     writes = runtime.jsonable(getattr(session, "sandbox_writes", None) or session.game.writes) or []
     report.update({
         "run": session.run_id, "project": session.project, "prompt": session.prompt,
