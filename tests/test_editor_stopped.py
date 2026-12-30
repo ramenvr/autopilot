@@ -279,6 +279,9 @@ def test_every_agent_hands_the_runs_stop_to_its_session(monkeypatch, name):
         monkeypatch.setitem(sys.modules, "openai_codex", sdk)
         monkeypatch.setitem(sys.modules, "openai_codex.types", types.SimpleNamespace(ReasoningEffort=None))
         monkeypatch.setattr(agent, "api_key", lambda: "none")
+    if name == "opencode":  # (it finds Bun and installs its packages before it opens the session: stand-ins for both)
+        monkeypatch.setenv("AUTOPILOT_BUN", "stand-in-bun")
+        monkeypatch.setattr(agent, "ensure_installed", lambda exe: None)
     target = agent if hasattr(agent, "open_session") else agent.sessionmod
     monkeypatch.setattr(target, "open_session", open_session)
     stop = cli.RunStop(types.SimpleNamespace())
