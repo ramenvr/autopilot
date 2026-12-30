@@ -47,6 +47,8 @@ import sys
 import threading
 import time
 
+import requests
+
 from . import (
     account,
     agents,
@@ -1981,7 +1983,10 @@ def cmd_serve(link, args):
             pass
         elif kind == "start":
             if lanes.busy():
-                link.send({"type": "status", "text": "A run is going: steer it, or stop it first"})
+                try:
+                    link.send({"type": "status", "text": "A run is going: steer it, or stop it first"})
+                except requests.ConnectionError:
+                    pass  # (the plugin went while it waited)
             else:
                 run = msg.get("run") or {}
                 with lock:  # (the tab's own run plays on in a game kept open, and closes it as every run of its)

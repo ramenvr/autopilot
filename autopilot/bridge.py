@@ -21,6 +21,7 @@ import time
 import uuid
 
 import requests
+from websockets.exceptions import ConnectionClosed
 
 import autopilot
 
@@ -172,7 +173,10 @@ class Link:
                     raise requests.ConnectionError("the game is reconnecting (too much waiting for it)")
                 self._held.append(frame)
                 return
-            self._send(frame)
+            try:
+                self._send(frame)
+            except (ConnectionClosed, OSError) as e:  # (closed a moment ago: closed says so, and why, once it is read)
+                raise requests.ConnectionError("the game is disconnected (its connection has just closed)") from e
 
     def suspend(self, bound=None):
         """The plugin's connection closed for a reload (RELOAD_CLOSE): hold what is sent until it resumes. Requests

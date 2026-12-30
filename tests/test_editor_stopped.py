@@ -11,6 +11,8 @@ import types
 
 import pytest
 import requests
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.frames import Close
 from websockets.sync.client import connect as ws_connect
 
 from autopilot import bridge, cli
@@ -177,6 +179,65 @@ def test_a_run_of_a_lane_sees_it(service):
     stop = cli.RunStop(bridge.Lane(service.link, 2, 2))
     service.ws.close(bridge.EDITOR_STOPPED_CLOSE)
     assert until(stop)
+
+
+# -- a connection that closes while the brain sends ----------------------------------------------------------------
+
+def closed_under(link, error):
+    """The link as it is for a moment after its connection has closed: nothing has told it yet, and a send fails.
+    .tried: what was sent."""
+    link.tried = []
+
+    def send(frame):
+        link.tried.append(frame)
+        raise error
+    link._send = send
+    return link
+
+
+@pytest.mark.parametrize("error", [ConnectionClosedError(Close(4001, "it hung"), None), ConnectionClosedOK(None, None),
+                                   ConnectionError("the plugin's HTTP connection has ended")])
+def test_a_send_on_a_connection_that_just_closed_is_a_lost_game_whatever_the_transport_says(error):
+    link = closed_under(bridge.Link(lambda frame: None), error)
+    link.status("Stopping")  # (a progress line is nothing to fail on)
+    with pytest.raises(requests.ConnectionError, match="the game is disconnected"):
+        link.request("ping")
+    with pytest.raises(requests.ConnectionError, match="the game is disconnected"):
+        link.post("ping")
+
+
+@pytest.mark.parametrize("frame", [{"type": "stop"}, {"type": "start", "run": {"kind": "goal", "goal": "win"}}])
+def test_the_service_outlives_a_plugin_that_sends_and_closes_at_once(service, monkeypatch, frame):
+    """The plugin's last frame is read after its connection has closed: what is answered to it reaches nobody."""
+    playing, stopped = threading.Event(), threading.Event()
+
+    def run(link, prompt, *args, stop=None, **kwargs):
+        playing.set()
+        if until(cli.RunStop(link, stop), 10):
+            stopped.set()
+
+    monkeypatch.setattr(cli, "run_prompt", run)
+    ended = []
+
+    def serve():
+        try:
+            cli.cmd_serve(service.link, types.SimpleNamespace(path=None, model=None))
+        except BaseException as e:  # noqa: BLE001 (what ended it is what is asked)
+            ended.append(e)
+
+    threading.Thread(target=serve, daemon=True).start()
+    service.ws.send(json.dumps({"type": "start", "run": {"kind": "goal", "goal": "win"}}))
+    assert playing.wait(10)
+    link = closed_under(service.served, ConnectionClosedError(Close(4001, "it hung"), None))
+    service.ws.send(json.dumps(frame))
+    assert until(lambda: link.tried, 10)
+    service.ws.close(bridge.EDITOR_STOPPED_CLOSE, "it hung")
+    assert stopped.wait(10)  # (the run ended)
+    again = service.connect()  # (and the service takes the next editor)
+    again.send(json.dumps({"type": "instructions"}))
+    while json.loads(again.recv(timeout=10))["type"] != "instructions":
+        pass
+    assert ended == []
 
 
 # -- the run's result ---------------------------------------------------------------------------------------------
